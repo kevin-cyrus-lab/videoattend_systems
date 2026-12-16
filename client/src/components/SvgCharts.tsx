@@ -43,8 +43,8 @@ export function TimelineChart({ data, height = 190 }: { data: TimelinePoint[]; h
         const val = Math.round(maxVal * frac)
         return (
           <g key={frac}>
-            <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="#e2e8f0" strokeDasharray="3 3" />
-            <text x={padL - 6} y={y + 3} textAnchor="end" fontSize="10" fill="#64748b">
+            <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="#202736" strokeDasharray="3 3" />
+            <text x={padL - 6} y={y + 3} textAnchor="end" fontSize="10" fill="#94a3b8">
               {val}
             </text>
           </g>
@@ -63,7 +63,7 @@ export function TimelineChart({ data, height = 190 }: { data: TimelinePoint[]; h
             <rect x={x - barW - 1} y={padT + innerH - entH} width={barW} height={entH} fill="#059669" opacity="0.85" rx="2" />
             <rect x={x + 1} y={padT + innerH - extH} width={barW} height={extH} fill="#d97706" opacity="0.85" rx="2" />
             {showLabel && (
-              <text x={x} y={h - 8} textAnchor="middle" fontSize="10" fill="#64748b">
+              <text x={x} y={h - 8} textAnchor="middle" fontSize="10" fill="#94a3b8">
                 {label}
               </text>
             )}
@@ -72,7 +72,7 @@ export function TimelineChart({ data, height = 190 }: { data: TimelinePoint[]; h
       })}
 
       {data.some((d) => d.occupancy !== undefined) && (
-        <path d={occPath} fill="none" stroke="#4f46e5" strokeWidth="2.4" />
+        <path d={occPath} fill="none" stroke="#3b82f6" strokeWidth="2.4" />
       )}
     </svg>
   )

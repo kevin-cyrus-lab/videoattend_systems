@@ -1,0 +1,32 @@
+services:
+  # All-in-one Full-Stack Service (React Control Centre + Mobile Staff Portal + Node API + WebSocket + SQLite Disk)
+  - type: web
+    name: campusvision-app
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /healthz
+    disk:
+      name: campusvision-data
+      mountPath: /var/data
+      sizeGB: 10
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 8080
+      - key: DATA_DIR
+        value: /var/data
+      - key: CAMPUS_TIMEZONE
+        value: Asia/Kolkata
+      - key: CLIENT_ORIGIN
+        value: "*"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: BIOMETRIC_ENCRYPTION_KEY
+        generateValue: true
+      - key: INTERNAL_SERVICE_SECRET
+        generateValue: true
+      # Optional: point to a Cloud/Tunneled AI engine URL if reachable from Render
+      - key: AI_SERVER_URL
+        value: http://127.0.0.1:5050

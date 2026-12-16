@@ -1,4 +1,5 @@
 const http = require('http')
+const https = require('https')
 const fs = require('fs')
 const path = require('path')
 const express = require('express')
@@ -11,10 +12,15 @@ const {
   getJwtSecret,
   getInternalSecret,
   encryptText,
+  decryptText,
   encryptJson,
   maskRtspUrl,
   maskSecretsInText,
+  isValidIpv4,
+  isValidSubnetMask,
+  isValidHostOrIp,
   parseRtspUrl,
+  buildRtspUrl,
 } = require('./crypto')
 const { applyOccupancyEvent } = require('./db')
 const {
@@ -26,6 +32,8 @@ const {
   pushCameraConfigToAi,
 } = require('./aiClient')
 const {
+  PHOTOS_DIR,
+  TEST_VIDEOS_DIR,
   UNKNOWNS_DIR,
   getSetting,
   addSystemLog,
@@ -33,6 +41,21 @@ const {
   processIncomingEvent,
   purgeExpiredUnknowns,
 } = require('./attendanceService')
+const {
+  getRolePermissions,
+  hasPermission,
+  registerVmsRoutes,
+} = require('./vmsRoutes')
+
+function buildCorsOriginHandler() {
+  const raw = (process.env.CLIENT_ORIGIN || '').trim()
+  if (!raw || raw === '*') return true
+  const allowed = raw.split(',').map((s) => s.trim()).filter(Boolean)
+  return (origin, cb) => {
+    if (!origin || allowed.includes(origin)) return cb(null, true)
+    return cb(new Error('CORS origin not allowed'))
+  }
+}
 
 function createApp(db, options = {}) {
   const app = express()
@@ -40,14 +63,23 @@ function createApp(db, options = {}) {
   const JWT_SECRET = getJwtSecret()
   const INTERNAL_SECRET = getInternalSecret()
 
-  app.use(cors({ origin: process.env.CLIENT_ORIGIN || true, credentials: true }))
+  app.set('trust proxy', 1)
+  app.use(cors({ origin: buildCorsOriginHandler(), credentials: true }))
   app.use(express.json({ limit: '15mb' }))
 
-  const photosDir = path.join(__dirname, 'uploads', 'photos')
-  const testVideosDir = path.join(__dirname, 'uploads', 'test_videos')
+  const photosDir = PHOTOS_DIR
+  const testVideosDir = TEST_VIDEOS_DIR
   fs.mkdirSync(photosDir, { recursive: true })
   fs.mkdirSync(testVideosDir, { recursive: true })
   app.use('/photos', express.static(photosDir))
+
+  // In-memory cache of Edge AI agent state/snapshots pushed from campus LAN over HTTPS
+  const edgeState = {
+    updatedAt: 0,
+    aiData: null,
+    snapshots: new Map(), // camUid -> { jpg: Buffer, updatedAt: number }
+  }
+  app.locals.edgeState = edgeState
 
   const userName = (id) => {
     const u = db.prepare('SELECT name FROM users WHERE id=?').get(id)
@@ -86,14 +118,14 @@ function createApp(db, options = {}) {
   }
 
   function adminOnly(req, res, next) {
-    if (req.user.role !== 'admin') {
+    if (!['admin', 'super_admin', 'campus_admin'].includes(req.user.role)) {
       return res.status(403).json({ error: 'Administrator access required' })
     }
     next()
   }
 
   function operatorOrAdmin(req, res, next) {
-    if (!['admin', 'faculty'].includes(req.user.role)) {
+    if (!['admin', 'super_admin', 'campus_admin', 'security_operator', 'faculty', 'attendance_reviewer'].includes(req.user.role)) {
       return res.status(403).json({ error: 'Operator or Administrator access required' })
     }
     next()
@@ -161,15 +193,31 @@ function createApp(db, options = {}) {
     if (!u || !bcrypt.compareSync(password || '', u.password)) {
       return res.status(401).json({ error: 'Invalid email or password' })
     }
+    if (u.status === 'disabled') {
+      return res.status(403).json({ error: 'User account is disabled' })
+    }
+    try {
+      db.prepare('UPDATE users SET last_login_at=? WHERE id=?').run(new Date().toISOString(), u.id)
+    } catch {}
     const token = jwt.sign({ id: u.id, role: u.role, name: u.name }, JWT_SECRET, { expiresIn: '12h' })
     addAudit(u.name, `Logged in (${u.role})`)
-    res.json({ token, user: { id: u.id, email: u.email, name: u.name, role: u.role } })
+    res.json({
+      token,
+      user: {
+        id: u.id,
+        email: u.email,
+        name: u.name,
+        role: u.role,
+        department: u.department || 'CSE',
+        permissions: getRolePermissions(u.role),
+      },
+    })
   })
 
   app.get('/api/auth/me', auth, (req, res) => {
-    const u = db.prepare('SELECT id, email, name, role FROM users WHERE id=?').get(req.user.id)
+    const u = db.prepare('SELECT id, email, name, role, department, status FROM users WHERE id=?').get(req.user.id)
     if (!u) return res.status(401).json({ error: 'User not found' })
-    res.json({ user: u })
+    res.json({ user: { ...u, permissions: getRolePermissions(u.role) } })
   })
 
   app.post('/api/auth/stream-ticket', auth, (req, res) => {
@@ -184,6 +232,26 @@ function createApp(db, options = {}) {
   // ══════════════════════════════════════════════════════
   // INTERNAL AI EVENT INGESTION
   // ══════════════════════════════════════════════════════
+  app.get('/healthz', (req, res) => {
+    res.json({ ok: true, service: 'campusvision-backend', ts: new Date().toISOString() })
+  })
+
+  app.post('/api/internal/edge-sync', internalOnly, (req, res) => {
+    const { ai_status: aiData, snapshots } = req.body || {}
+    edgeState.updatedAt = Date.now()
+    if (aiData && typeof aiData === 'object') {
+      edgeState.aiData = aiData
+    }
+    if (snapshots && typeof snapshots === 'object') {
+      for (const [uid, b64] of Object.entries(snapshots)) {
+        if (typeof b64 === 'string' && b64.length > 0) {
+          edgeState.snapshots.set(uid, { jpg: Buffer.from(b64, 'base64'), updatedAt: Date.now() })
+        }
+      }
+    }
+    res.json({ ok: true })
+  })
+
   app.post('/api/internal/events', internalOnly, (req, res) => {
     const result = processIncomingEvent(db, req.body || {})
     if (!result.ok) {
@@ -288,27 +356,66 @@ function createApp(db, options = {}) {
         `).all(displaySession.id)
       : []
 
-    const aiStatus = await getAiStatus()
-    const camConfigs = db.prepare('SELECT role, name, ip_address, port, stream_path, has_credentials, enabled, updated_at FROM camera_configs').all()
+    const aiResRaw = await getAiStatus()
+    const edgeFresh = Date.now() - edgeState.updatedAt < 15000 && edgeState.aiData
+    const aiStatus = aiResRaw.ok ? aiResRaw : (edgeFresh ? { ok: true, data: { ...edgeState.aiData, mode: 'edge_push' } } : aiResRaw)
+    let camConfigs = []
+    try {
+      camConfigs = db.prepare(`
+        SELECT c.camera_uid, c.role, c.name, c.ip_address, c.port, c.stream_path, c.substream_path,
+               c.has_credentials, c.enabled, c.management_ip, c.subnet_mask, c.gateway,
+               c.transport, c.codec_preference, c.connect_timeout_ms, c.read_timeout_ms,
+               c.physical_location, c.direction, c.building_id, c.floor_id, c.room_id,
+               c.recording_policy, c.attendance_eligible, c.updated_at,
+               b.name AS building_name, r.name AS room_name
+        FROM cameras c
+        LEFT JOIN buildings b ON b.id = c.building_id
+        LEFT JOIN rooms r ON r.id = c.room_id
+        ORDER BY CASE WHEN c.camera_uid='entry' THEN 0 WHEN c.camera_uid='exit' THEN 1 ELSE 2 END, c.id ASC
+      `).all()
+    } catch {
+      camConfigs = db.prepare(`
+        SELECT role AS camera_uid, role, name, ip_address, port, stream_path, has_credentials, enabled,
+               management_ip, subnet_mask, gateway, transport, codec_preference,
+               connect_timeout_ms, read_timeout_ms, updated_at
+        FROM camera_configs
+      `).all()
+    }
     const aiCams = (aiStatus.ok && aiStatus.data && aiStatus.data.cameras) || {}
 
-    const cameras = camConfigs.map((c) => ({
-      ...c,
-      masked_url: maskRtspUrl(`rtsp://user:pass@${c.ip_address}:${c.port}${c.stream_path}`),
-      live: aiCams[c.role] || {
-        role: c.role,
-        name: c.name,
-        ip_address: c.ip_address,
-        status: aiStatus.ok ? 'disconnected' : 'ai_offline',
-        fps: 0,
-        processing_fps: 0,
-        latency_ms: 0,
-        resolution: '—',
-        last_frame_at: null,
-        reconnect_attempts: 0,
-        faces_detected: 0,
-      },
-    }))
+    const cameras = camConfigs.map((c) => {
+      const uid = c.camera_uid || c.role
+      return {
+        ...c,
+        camera_uid: uid,
+        masked_url: c.has_credentials
+          ? `rtsp://****:****@${c.ip_address}:${c.port}${c.stream_path}`
+          : `rtsp://${c.ip_address}:${c.port}${c.stream_path}`,
+        live: aiCams[uid] || aiCams[c.role] || {
+          camera_uid: uid,
+          role: c.role,
+          name: c.name,
+          ip_address: c.ip_address,
+          status: aiStatus.ok ? 'disconnected' : 'ai_offline',
+          fps: 0,
+          processing_fps: 0,
+          latency_ms: 0,
+          resolution: '—',
+          last_frame_at: null,
+          reconnect_attempts: 0,
+          faces_detected: 0,
+        },
+      }
+    })
+
+    const today = new Date().toISOString().slice(0, 10)
+    const openReviewCases = db.prepare("SELECT COUNT(*) c FROM review_cases WHERE status IN ('open','in_review','more_evidence_requested','escalated')").get().c
+    const staffSubmissionsToday = db.prepare('SELECT COUNT(*) c FROM staff_verifications WHERE submitted_at >= ?').get(today).c
+    const activeRecordings = db.prepare('SELECT COUNT(*) c FROM recordings').get().c
+    const buildingsCount = db.prepare('SELECT COUNT(*) c FROM buildings').get().c
+    const activeSessionsCount = db.prepare("SELECT COUNT(*) c FROM sessions WHERE status='active' AND COALESCE(is_test_session,0)=0").get().c
+    const onlineCameras = cameras.filter((c) => c.live?.status === 'connected').length
+    const errorCameras = cameras.filter((c) => ['error', 'stream_unstable', 'network_unreachable', 'authentication_failed', 'decoder_unavailable'].includes(c.live?.status || c.live?.diagnostic_state || '')).length
 
     res.json({
       activeSession,
@@ -317,6 +424,17 @@ function createApp(db, options = {}) {
       recentEvents,
       timeline,
       cameras,
+      campusStats: {
+        totalCameras: cameras.length,
+        onlineCameras,
+        offlineCameras: Math.max(0, cameras.length - onlineCameras),
+        errorCameras,
+        activeRecordings,
+        activeSessionsCount,
+        openReviewCases,
+        staffSubmissionsToday,
+        buildingsCount,
+      },
       ai: aiStatus.ok ? { online: true, ...aiStatus.data } : { online: false, error: aiStatus.data?.error || 'AI server offline' },
       timezone: getSetting(db, 'campus_timezone', 'Asia/Kolkata'),
       testModeEnabled: getSetting(db, 'test_mode_enabled', 'false') === 'true',
@@ -328,37 +446,88 @@ function createApp(db, options = {}) {
   // CAMERAS & DIAGNOSTICS
   // ══════════════════════════════════════════════════════
   app.get('/api/cameras', auth, async (req, res) => {
-    const rows = db.prepare('SELECT role, name, ip_address, port, stream_path, has_credentials, enabled, zone_json, updated_at, updated_by FROM camera_configs').all()
-    const aiRes = await getAiStatus()
+    let rows = []
+    try {
+      rows = db.prepare(`
+        SELECT c.*, b.name AS building_name, f.name AS floor_name, r.name AS room_name, r.code AS room_code
+        FROM cameras c
+        LEFT JOIN buildings b ON b.id = c.building_id
+        LEFT JOIN floors f ON f.id = c.floor_id
+        LEFT JOIN rooms r ON r.id = c.room_id
+        ORDER BY CASE WHEN c.camera_uid='entry' THEN 0 WHEN c.camera_uid='exit' THEN 1 ELSE 2 END, c.id ASC
+      `).all()
+    } catch {
+      rows = db.prepare('SELECT *, role AS camera_uid FROM camera_configs').all()
+    }
+    const aiResRaw = await getAiStatus()
+    const edgeFresh = Date.now() - edgeState.updatedAt < 15000 && edgeState.aiData
+    const aiRes = aiResRaw.ok ? aiResRaw : (edgeFresh ? { ok: true, data: { ...edgeState.aiData, mode: 'edge_push' } } : aiResRaw)
     const aiCams = (aiRes.ok && aiRes.data && aiRes.data.cameras) || {}
-    const cameras = rows.map((r) => ({
-      ...r,
-      zone: r.zone_json ? JSON.parse(r.zone_json) : null,
-      masked_url: r.has_credentials
-        ? `rtsp://****:****@${r.ip_address}:${r.port}${r.stream_path}`
-        : `rtsp://${r.ip_address}:${r.port}${r.stream_path}`,
-      live: aiCams[r.role] || {
-        role: r.role,
-        status: aiRes.ok ? 'disconnected' : 'ai_offline',
-        fps: 0,
-        processing_fps: 0,
-        latency_ms: 0,
-        resolution: '—',
-        reconnect_attempts: 0,
-        faces_detected: 0,
-      },
-    }))
+    const cameras = rows.map((r) => {
+      const uid = r.camera_uid || r.role
+      return {
+        ...r,
+        rtsp_url_enc: undefined,
+        substream_url_enc: undefined,
+        camera_uid: uid,
+        zone: r.zone_json ? JSON.parse(r.zone_json) : null,
+        masked_url: r.has_credentials
+          ? `rtsp://****:****@${r.ip_address}:${r.port}${r.stream_path}`
+          : `rtsp://${r.ip_address}:${r.port}${r.stream_path}`,
+        live: aiCams[uid] || aiCams[r.role] || {
+          camera_uid: uid,
+          role: r.role,
+          status: aiRes.ok ? 'disconnected' : 'ai_offline',
+          fps: 0,
+          processing_fps: 0,
+          latency_ms: 0,
+          resolution: '—',
+          reconnect_attempts: 0,
+          faces_detected: 0,
+        },
+      }
+    })
     res.json({ cameras, aiOnline: aiRes.ok })
   })
 
   app.put('/api/cameras/:role', auth, adminOnly, async (req, res) => {
-    const { role } = req.params
-    if (!['entry', 'exit'].includes(role)) {
-      return res.status(400).json({ error: 'Camera role must be entry or exit' })
-    }
-    const { name, rtsp_url: rtspUrl, enabled, zone } = req.body || {}
-    const existing = db.prepare('SELECT * FROM camera_configs WHERE role=?').get(role)
+    const camParam = req.params.role
+    const existing = db.prepare('SELECT * FROM cameras WHERE camera_uid=? OR role=?').get(camParam, camParam)
+      || db.prepare('SELECT *, role AS camera_uid FROM camera_configs WHERE role=?').get(camParam)
     if (!existing) return res.status(404).json({ error: 'Camera config not found' })
+    const role = existing.role
+    const camUid = existing.camera_uid || existing.role
+    const {
+      name,
+      role: bodyRole,
+      rtsp_url: rtspUrl,
+      ip_address: bodyIp,
+      port: bodyPort,
+      stream_path: bodyPath,
+      substream_path: bodySubPath,
+      username: bodyUser,
+      password: bodyPass,
+      clear_credentials: clearCreds,
+      management_ip: bodyMgmtIp,
+      subnet_mask: bodySubnetMask,
+      gateway: bodyGateway,
+      transport: bodyTransport,
+      codec_preference: bodyCodec,
+      connect_timeout_ms: bodyConnTimeout,
+      read_timeout_ms: bodyReadTimeout,
+      building_id: bodyBuildingId,
+      floor_id: bodyFloorId,
+      room_id: bodyRoomId,
+      physical_location: bodyPhysicalLocation,
+      direction: bodyDirection,
+      recording_policy: bodyRecPolicy,
+      attendance_eligible: bodyAttEligible,
+      enabled,
+      zone,
+    } = req.body || {}
+
+    const existingUrl = decryptText(existing.rtsp_url_enc) || `rtsp://${existing.ip_address}:${existing.port}${existing.stream_path}`
+    const existingParsed = parseRtspUrl(existingUrl)
 
     let ip = existing.ip_address
     let port = existing.port
@@ -376,44 +545,136 @@ function createApp(db, options = {}) {
       streamPath = parsed.streamPath || '/stream1'
       rtspUrlEnc = encryptText(rtspUrl.trim())
       hasCredentials = parsed.hasCredentials ? 1 : 0
+    } else if (
+      bodyIp !== undefined ||
+      bodyPort !== undefined ||
+      bodyPath !== undefined ||
+      bodyUser !== undefined ||
+      bodyPass !== undefined ||
+      clearCreds
+    ) {
+      ip = bodyIp !== undefined ? String(bodyIp).trim() : existing.ip_address
+      if (!isValidHostOrIp(ip)) {
+        return res.status(400).json({ error: 'Invalid RTSP IP address or hostname' })
+      }
+      port = bodyPort !== undefined ? Number(bodyPort) : Number(existing.port || 554)
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return res.status(400).json({ error: 'RTSP port must be between 1 and 65535' })
+      }
+      streamPath = bodyPath !== undefined ? String(bodyPath).trim() : (existing.stream_path || '/stream1')
+      if (!streamPath.startsWith('/')) streamPath = `/${streamPath}`
+
+      let nextUser = existingParsed.valid && !existingParsed.hasPlaceholderCredentials ? existingParsed.username : ''
+      let nextPass = existingParsed.valid && !existingParsed.hasPlaceholderCredentials ? existingParsed.password : ''
+      if (clearCreds) {
+        nextUser = ''
+        nextPass = ''
+      } else {
+        if (bodyUser !== undefined && String(bodyUser).trim() !== '') nextUser = String(bodyUser).trim()
+        if (bodyPass !== undefined && String(bodyPass) !== '') nextPass = String(bodyPass)
+      }
+      const rebuilt = buildRtspUrl({ ip, port, streamPath, username: nextUser, password: nextPass })
+      const reParsed = parseRtspUrl(rebuilt)
+      rtspUrlEnc = encryptText(rebuilt)
+      hasCredentials = reParsed.hasCredentials ? 1 : 0
+    }
+
+    const managementIp = bodyMgmtIp !== undefined ? String(bodyMgmtIp).trim() : (existing.management_ip || '')
+    if (managementIp && !isValidHostOrIp(managementIp)) {
+      return res.status(400).json({ error: 'Invalid camera management IP address' })
+    }
+    const subnetMask = bodySubnetMask !== undefined ? String(bodySubnetMask).trim() : (existing.subnet_mask || '255.255.255.0')
+    if (subnetMask && !isValidSubnetMask(subnetMask)) {
+      return res.status(400).json({ error: 'Invalid subnet mask (e.g. 255.255.255.0)' })
+    }
+    const gateway = bodyGateway !== undefined ? String(bodyGateway).trim() : (existing.gateway || '')
+    if (gateway && !isValidIpv4(gateway)) {
+      return res.status(400).json({ error: 'Invalid gateway IPv4 address' })
+    }
+    const transport = bodyTransport !== undefined ? String(bodyTransport).toLowerCase() : (existing.transport || 'tcp')
+    if (!['tcp', 'udp'].includes(transport)) {
+      return res.status(400).json({ error: 'Transport must be tcp or udp' })
+    }
+    const codecPref = bodyCodec !== undefined ? String(bodyCodec).toLowerCase() : (existing.codec_preference || 'auto')
+    if (!['auto', 'h264', 'h265'].includes(codecPref)) {
+      return res.status(400).json({ error: 'Codec preference must be auto, h264, or h265' })
+    }
+    const connectTimeoutMs = bodyConnTimeout !== undefined ? Number(bodyConnTimeout) : Number(existing.connect_timeout_ms || 8000)
+    const readTimeoutMs = bodyReadTimeout !== undefined ? Number(bodyReadTimeout) : Number(existing.read_timeout_ms || 5000)
+    if (!Number.isFinite(connectTimeoutMs) || connectTimeoutMs < 1000 || connectTimeoutMs > 30000) {
+      return res.status(400).json({ error: 'Connection timeout must be between 1000 and 30000 ms' })
+    }
+    if (!Number.isFinite(readTimeoutMs) || readTimeoutMs < 1000 || readTimeoutMs > 30000) {
+      return res.status(400).json({ error: 'Read timeout must be between 1000 and 30000 ms' })
     }
 
     const now = new Date().toISOString()
     const zoneJson = zone !== undefined ? (zone ? JSON.stringify(zone) : null) : existing.zone_json
+    const nextRole = ['entry', 'exit'].includes(camUid) ? camUid : (bodyRole || role)
+    const nextSubPath = bodySubPath !== undefined ? bodySubPath : (existing.substream_path || '/stream2')
+
+    if (['entry', 'exit'].includes(camUid)) {
+      db.prepare(`
+        UPDATE camera_configs
+        SET name=?, ip_address=?, port=?, stream_path=?, rtsp_url_enc=?, has_credentials=?, enabled=?, zone_json=?,
+            management_ip=?, subnet_mask=?, gateway=?, transport=?, codec_preference=?, connect_timeout_ms=?, read_timeout_ms=?,
+            updated_at=?, updated_by=?
+        WHERE role=?
+      `).run(
+        name || existing.name, ip, port, streamPath, rtspUrlEnc, hasCredentials,
+        enabled === undefined ? existing.enabled : enabled ? 1 : 0, zoneJson,
+        managementIp || null, subnetMask, gateway || null, transport, codecPref,
+        Math.round(connectTimeoutMs), Math.round(readTimeoutMs), now, userName(req.user.id), camUid
+      )
+    }
+
     db.prepare(`
-      UPDATE camera_configs
-      SET name=?, ip_address=?, port=?, stream_path=?, rtsp_url_enc=?, has_credentials=?, enabled=?, zone_json=?, updated_at=?, updated_by=?
-      WHERE role=?
+      UPDATE cameras
+      SET name=?, role=?, ip_address=?, port=?, stream_path=?, substream_path=?, rtsp_url_enc=?, has_credentials=?,
+          enabled=?, management_ip=?, subnet_mask=?, gateway=?, transport=?, codec_preference=?,
+          connect_timeout_ms=?, read_timeout_ms=?, building_id=COALESCE(?, building_id),
+          floor_id=COALESCE(?, floor_id), room_id=COALESCE(?, room_id),
+          physical_location=COALESCE(?, physical_location), direction=COALESCE(?, direction),
+          recording_policy=COALESCE(?, recording_policy), attendance_eligible=COALESCE(?, attendance_eligible),
+          updated_at=?, updated_by=?
+      WHERE camera_uid=?
     `).run(
-      name || existing.name,
-      ip,
-      port,
-      streamPath,
-      rtspUrlEnc,
-      hasCredentials,
+      name || existing.name, nextRole, ip, port, streamPath, nextSubPath, rtspUrlEnc, hasCredentials,
       enabled === undefined ? existing.enabled : enabled ? 1 : 0,
-      zoneJson,
-      now,
-      userName(req.user.id),
-      role
+      managementIp || null, subnetMask, gateway || null, transport, codecPref,
+      Math.round(connectTimeoutMs), Math.round(readTimeoutMs),
+      bodyBuildingId ?? null, bodyFloorId ?? null, bodyRoomId ?? null,
+      bodyPhysicalLocation ?? null, bodyDirection ?? null, bodyRecPolicy ?? null,
+      bodyAttEligible === undefined ? null : (bodyAttEligible ? 1 : 0),
+      now, userName(req.user.id), camUid
     )
 
-    const updated = db.prepare('SELECT * FROM camera_configs WHERE role=?').get(role)
+    const updated = db.prepare('SELECT * FROM cameras WHERE camera_uid=?').get(camUid)
+      || db.prepare('SELECT *, role AS camera_uid FROM camera_configs WHERE role=?').get(camUid)
     await pushCameraConfigToAi(updated)
-    addAudit(userName(req.user.id), `Updated ${role.toUpperCase()} camera configuration (${ip}:${port})`)
-    addSystemLog(db, 'info', 'camera', `Updated ${role} camera config for ${ip}:${port}`)
-    broadcast('camera_update', { role })
+    addAudit(userName(req.user.id), `Updated ${camUid.toUpperCase()} camera configuration (${ip}:${port})`)
+    addSystemLog(db, 'info', 'camera', `Updated ${camUid} camera config for ${ip}:${port}`)
+    broadcast('camera_update', { role: camUid, cameraUid: camUid })
 
     res.json({
       ok: true,
       camera: {
+        camera_uid: updated.camera_uid || updated.role,
         role: updated.role,
         name: updated.name,
         ip_address: updated.ip_address,
         port: updated.port,
         stream_path: updated.stream_path,
+        substream_path: updated.substream_path || '/stream2',
         has_credentials: updated.has_credentials,
         enabled: updated.enabled,
+        management_ip: updated.management_ip,
+        subnet_mask: updated.subnet_mask,
+        gateway: updated.gateway,
+        transport: updated.transport,
+        codec_preference: updated.codec_preference,
+        connect_timeout_ms: updated.connect_timeout_ms,
+        read_timeout_ms: updated.read_timeout_ms,
         masked_url: updated.has_credentials
           ? `rtsp://****:****@${updated.ip_address}:${updated.port}${updated.stream_path}`
           : `rtsp://${updated.ip_address}:${updated.port}${updated.stream_path}`,
@@ -422,21 +683,22 @@ function createApp(db, options = {}) {
   })
 
   app.post('/api/cameras/:role/start', auth, operatorOrAdmin, async (req, res) => {
-    const { role } = req.params
-    if (!['entry', 'exit'].includes(role)) return res.status(400).json({ error: 'Invalid camera role' })
-    const camRow = db.prepare('SELECT * FROM camera_configs WHERE role=?').get(role)
+    const camId = req.params.role
+    const camRow = db.prepare('SELECT * FROM cameras WHERE camera_uid=? OR role=?').get(camId, camId)
+      || db.prepare('SELECT *, role AS camera_uid FROM camera_configs WHERE role=?').get(camId)
     if (!camRow) return res.status(404).json({ error: 'Camera config not found' })
+    const uid = camRow.camera_uid || camRow.role
 
     await pushSettingsToAi(db, INTERNAL_SECRET)
     await pushTemplatesToAi(db)
     await pushCameraConfigToAi(camRow)
 
-    const r = await aiFetch(`/camera/${role}/start`, {
+    const r = await aiFetch(`/camera/${encodeURIComponent(uid)}/start`, {
       method: 'POST',
       body: JSON.stringify(req.body || {}),
     })
-    addAudit(userName(req.user.id), `Started ${role.toUpperCase()} camera stream`)
-    broadcast('camera_update', { role })
+    addAudit(userName(req.user.id), `Started ${uid.toUpperCase()} camera stream`)
+    broadcast('camera_update', { role: uid, cameraUid: uid })
     res.status(r.ok ? 200 : 400).json({
       ok: Boolean(r.data?.ok),
       error: maskSecretsInText(r.data?.error || ''),
@@ -445,27 +707,34 @@ function createApp(db, options = {}) {
   })
 
   app.post('/api/cameras/:role/stop', auth, operatorOrAdmin, async (req, res) => {
-    const { role } = req.params
-    if (!['entry', 'exit'].includes(role)) return res.status(400).json({ error: 'Invalid camera role' })
-    const r = await aiFetch(`/camera/${role}/stop`, { method: 'POST' })
-    addAudit(userName(req.user.id), `Stopped ${role.toUpperCase()} camera stream`)
-    broadcast('camera_update', { role })
+    const camId = req.params.role
+    const camRow = db.prepare('SELECT camera_uid, role FROM cameras WHERE camera_uid=? OR role=?').get(camId, camId)
+    const uid = camRow?.camera_uid || camId
+    const r = await aiFetch(`/camera/${encodeURIComponent(uid)}/stop`, { method: 'POST' })
+    addAudit(userName(req.user.id), `Stopped ${uid.toUpperCase()} camera stream`)
+    broadcast('camera_update', { role: uid, cameraUid: uid })
     res.json(r.data || { ok: false })
   })
 
   app.post('/api/cameras/:role/diagnostics', auth, operatorOrAdmin, async (req, res) => {
-    const { role } = req.params
-    if (!['entry', 'exit'].includes(role)) return res.status(400).json({ error: 'Invalid camera role' })
-    const camRow = db.prepare('SELECT * FROM camera_configs WHERE role=?').get(role)
+    const camId = req.params.role
+    const camRow = db.prepare('SELECT * FROM cameras WHERE camera_uid=? OR role=?').get(camId, camId)
+      || db.prepare('SELECT *, role AS camera_uid FROM camera_configs WHERE role=?').get(camId)
     if (!camRow) return res.status(404).json({ error: 'Camera config not found' })
+    const uid = camRow.camera_uid || camRow.role
 
     await pushSettingsToAi(db, INTERNAL_SECRET)
     await pushCameraConfigToAi(camRow)
-    const r = await aiFetch(`/camera/${role}/diagnostics`, { method: 'POST', timeoutMs: 12000 })
+    const scope = ['all', 'network', 'rtsp', 'decoder'].includes(req.body?.scope) ? req.body.scope : 'all'
+    const r = await aiFetch(`/camera/${encodeURIComponent(uid)}/diagnostics`, {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
+      timeoutMs: 14000,
+    })
     if (!r.ok) {
       return res.status(503).json({
         ok: false,
-        role,
+        role: uid,
         overall_status: 'ai_offline',
         diagnosis_code: 'ai_server_offline',
         recommendations: ['Start the Python AI server before running RTSP diagnostics.'],
@@ -476,7 +745,7 @@ function createApp(db, options = {}) {
     try {
       db.prepare('INSERT INTO camera_health_logs(camera_role, status, fps, latency_ms, error_message, recorded_at) VALUES(?,?,?,?,?,?)')
         .run(
-          role,
+          uid,
           report.overall_status || 'unknown',
           0,
           report.tcp_check?.latency_ms || 0,
@@ -490,21 +759,44 @@ function createApp(db, options = {}) {
   })
 
   app.get('/api/cameras/:role/enhance-preview', auth, operatorOrAdmin, async (req, res) => {
-    const { role } = req.params
-    if (!['entry', 'exit'].includes(role)) return res.status(400).json({ error: 'Invalid camera role' })
-    const r = await aiFetch(`/camera/${role}/enhance-preview`, { method: 'GET' })
+    const camId = req.params.role
+    const r = await aiFetch(`/camera/${encodeURIComponent(camId)}/enhance-preview`, { method: 'GET' })
     res.status(r.status || 200).json(r.data)
   })
 
   app.get('/api/cameras/:role/stream', streamAuth, (req, res) => {
-    const { role } = req.params
-    if (!['entry', 'exit'].includes(role)) return res.status(400).json({ error: 'Invalid camera role' })
+    const camId = req.params.role
+    const width = Number(req.query.width || 720)
+    const target = new URL(`${AI_BASE_URL()}/camera/${encodeURIComponent(camId)}/stream?width=${width}`)
+    const transportMod = target.protocol === 'https:' ? https : http
+    let edgeInterval = null
 
-    const target = new URL(`${AI_BASE_URL()}/camera/${role}/stream`)
-    const proxyReq = http.get(target, (proxyRes) => {
+    const fallbackToEdgeMjpeg = () => {
+      const snap = edgeState.snapshots.get(camId)
+      if (!snap || Date.now() - snap.updatedAt > 15000) {
+        if (!res.headersSent) res.status(503).json({ error: 'AI stream server offline' })
+        return
+      }
+      res.writeHead(200, {
+        'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        Connection: 'keep-alive',
+      })
+      const sendFrame = () => {
+        const cur = edgeState.snapshots.get(camId)
+        if (!cur || Date.now() - cur.updatedAt > 20000) return
+        res.write(`--frame\r\nContent-Type: image/jpeg\r\n\r\n`)
+        res.write(cur.jpg)
+        res.write('\r\n')
+      }
+      sendFrame()
+      edgeInterval = setInterval(sendFrame, 1000)
+    }
+
+    const proxyReq = transportMod.get(target, (proxyRes) => {
       if (proxyRes.statusCode !== 200) {
-        res.status(proxyRes.statusCode || 503).json({ error: 'Camera stream unavailable' })
         proxyRes.resume()
+        fallbackToEdgeMjpeg()
         return
       }
       res.writeHead(200, {
@@ -515,9 +807,10 @@ function createApp(db, options = {}) {
       proxyRes.pipe(res)
     })
     proxyReq.on('error', () => {
-      if (!res.headersSent) res.status(503).json({ error: 'AI stream server offline' })
+      fallbackToEdgeMjpeg()
     })
     req.on('close', () => {
+      if (edgeInterval) clearInterval(edgeInterval)
       proxyReq.destroy()
     })
   })
@@ -1667,6 +1960,19 @@ function createApp(db, options = {}) {
     addAudit(userName(req.user.id), `Executed isolated Test Mode scenario on session #${testSessionId}`)
     res.json({ ok: true, testSessionId, eventsProcessed: results.length, summary })
   })
+
+  // Register CampusVision Multi-Camera VMS, Campus Hierarchy, Staff Verification, Investigation, Recordings & RBAC routes
+  registerVmsRoutes(app, { db, auth, streamAuth, broadcast, userName, addAudit, getSetting })
+
+  // Serve built React SPA when present (single-container Cloud Run / Render Web Service)
+  const clientDistDir = path.join(__dirname, '..', 'client', 'dist')
+  const clientDistIndex = path.join(clientDistDir, 'index.html')
+  if (fs.existsSync(clientDistIndex)) {
+    app.use(express.static(clientDistDir))
+    app.get(/^(?!\/api\/|\/photos\/|\/ws|\/healthz).*/, (req, res) => {
+      res.sendFile(clientDistIndex)
+    })
+  }
 
   // Periodic retention helper exposed for index.js
   app.locals.purgeExpiredUnknowns = () => purgeExpiredUnknowns(db)

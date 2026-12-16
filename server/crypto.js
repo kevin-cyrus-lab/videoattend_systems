@@ -2,9 +2,10 @@ const crypto = require('crypto')
 const fs = require('fs')
 const path = require('path')
 
-const RUNTIME_SECRET_PATH = path.join(__dirname, '.runtime_secret')
+const RUNTIME_SECRET_PATH = path.join(process.env.DATA_DIR || __dirname, '.runtime_secret')
 
 function getOrCreateRuntimeSecret() {
+  fs.mkdirSync(path.dirname(RUNTIME_SECRET_PATH), { recursive: true })
   if (fs.existsSync(RUNTIME_SECRET_PATH)) {
     return fs.readFileSync(RUNTIME_SECRET_PATH, 'utf8').trim()
   }
@@ -96,6 +97,30 @@ function isPlaceholderCredentials(username, password) {
   )
 }
 
+function isValidIpv4(ip) {
+  if (!ip || typeof ip !== 'string') return false
+  const parts = ip.trim().split('.')
+  if (parts.length !== 4) return false
+  return parts.every((p) => /^\d+$/.test(p) && Number(p) >= 0 && Number(p) <= 255)
+}
+
+function isValidSubnetMask(mask) {
+  if (!isValidIpv4(mask)) return false
+  const octets = mask.trim().split('.').map(Number)
+  const num = ((octets[0] << 24) >>> 0) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
+  if (num === 0) return false
+  const inv = (~num) >>> 0
+  return ((inv + 1) & inv) === 0
+}
+
+function isValidHostOrIp(host) {
+  if (!host || typeof host !== 'string') return false
+  const h = host.trim()
+  if (!h || /\s/.test(h)) return false
+  if (/^[\d.]+$/.test(h)) return isValidIpv4(h)
+  return /^[a-zA-Z0-9.-]+$/.test(h)
+}
+
 function parseRtspUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') {
     return { valid: false, error: 'RTSP URL is required' }
@@ -106,8 +131,12 @@ function parseRtspUrl(rawUrl) {
   }
   try {
     const parsed = new URL(trimmed)
-    if (!parsed.hostname) {
-      return { valid: false, error: 'Camera IP or hostname is missing' }
+    if (!parsed.hostname || !isValidHostOrIp(parsed.hostname)) {
+      return { valid: false, error: 'Invalid camera IP address or hostname' }
+    }
+    const port = parsed.port ? Number(parsed.port) : 554
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { valid: false, error: 'RTSP port must be between 1 and 65535' }
     }
     const username = decodeURIComponent(parsed.username || '')
     const password = decodeURIComponent(parsed.password || '')
@@ -115,8 +144,10 @@ function parseRtspUrl(rawUrl) {
     return {
       valid: true,
       ip: parsed.hostname,
-      port: Number(parsed.port || 554),
+      port,
       streamPath: parsed.pathname + (parsed.search || ''),
+      username,
+      password,
       hasCredentials,
       hasPlaceholderCredentials: isPlaceholderCredentials(username, password),
       maskedUrl: maskRtspUrl(trimmed),
@@ -124,6 +155,14 @@ function parseRtspUrl(rawUrl) {
   } catch {
     return { valid: false, error: 'Malformed RTSP URL' }
   }
+}
+
+function buildRtspUrl({ ip, port = 554, streamPath = '/stream1', username = '', password = '' }) {
+  const cleanPath = streamPath.startsWith('/') ? streamPath : `/${streamPath}`
+  const authPart = username && password
+    ? `${encodeURIComponent(username)}:${encodeURIComponent(password)}@`
+    : ''
+  return `rtsp://${authPart}${ip}:${Number(port)}${cleanPath}`
 }
 
 module.exports = {
@@ -135,5 +174,9 @@ module.exports = {
   decryptJson,
   maskRtspUrl,
   maskSecretsInText,
+  isValidIpv4,
+  isValidSubnetMask,
+  isValidHostOrIp,
   parseRtspUrl,
+  buildRtspUrl,
 }

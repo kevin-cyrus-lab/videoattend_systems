@@ -65,7 +65,9 @@ async function bootstrapMissingTemplatesFromPhotos(db) {
   if (!students.length) return { bootstrapped: 0 }
 
   let bootstrapped = 0
-  const photosDir = path.join(__dirname, 'uploads', 'photos')
+  const photosDir = process.env.DATA_DIR
+    ? path.join(process.env.DATA_DIR, 'uploads', 'photos')
+    : path.join(__dirname, 'uploads', 'photos')
   const ins = db.prepare(`
     INSERT INTO biometric_templates(
       student_roll, sample_label, embedding_enc, quality_score,
@@ -140,14 +142,18 @@ async function pushTemplatesToAi(db) {
     }
   }
 
-  // Also keep legacy students_cache.json synchronized
-  try {
-    const cacheStudents = db.prepare('SELECT roll,student_id,reg_no,name,photo FROM students WHERE active=1 AND photo IS NOT NULL').all()
-    const aiDir = path.join(__dirname, '..', 'ai')
-    fs.mkdirSync(aiDir, { recursive: true })
-    fs.writeFileSync(path.join(aiDir, 'students_cache.json'), JSON.stringify(cacheStudents))
-  } catch {
-    // Non-fatal
+  // Also keep legacy students_cache.json synchronized (skip during isolated unit tests)
+  if (process.env.DISABLE_CACHE_SYNC !== '1') {
+    try {
+      const cacheStudents = db.prepare('SELECT roll,student_id,reg_no,name,photo FROM students WHERE active=1 AND photo IS NOT NULL').all()
+      if (cacheStudents.length > 0) {
+        const aiDir = path.join(__dirname, '..', 'ai')
+        fs.mkdirSync(aiDir, { recursive: true })
+        fs.writeFileSync(path.join(aiDir, 'students_cache.json'), JSON.stringify(cacheStudents))
+      }
+    } catch {
+      // Non-fatal
+    }
   }
 
   return aiFetch('/internal/templates', {
@@ -157,28 +163,56 @@ async function pushTemplatesToAi(db) {
   })
 }
 
+function buildAiCamPayload(camRow) {
+  const camUid = camRow.camera_uid || camRow.role
+  return {
+    camera_uid: camUid,
+    role: camRow.role || camUid,
+    name: camRow.name,
+    ip_address: camRow.ip_address,
+    rtsp_url: decryptText(camRow.rtsp_url_enc) || '',
+    substream_url: camRow.substream_url_enc ? (decryptText(camRow.substream_url_enc) || '') : '',
+    enabled: Boolean(camRow.enabled),
+    zone: camRow.zone_json ? JSON.parse(camRow.zone_json) : null,
+    management_ip: camRow.management_ip || '',
+    subnet_mask: camRow.subnet_mask || '255.255.255.0',
+    gateway: camRow.gateway || '',
+    transport: camRow.transport || 'tcp',
+    codec_preference: camRow.codec_preference || 'auto',
+    connect_timeout_ms: Number(camRow.connect_timeout_ms || 8000),
+    read_timeout_ms: Number(camRow.read_timeout_ms || 5000),
+  }
+}
+
 async function pushCameraConfigToAi(camRow) {
   if (!camRow) return { ok: false }
-  const rtspUrl = decryptText(camRow.rtsp_url_enc) || ''
-  return aiFetch(`/camera/${camRow.role}/configure`, {
+  const camUid = camRow.camera_uid || camRow.role
+  return aiFetch(`/camera/${encodeURIComponent(camUid)}/configure`, {
     method: 'POST',
-    body: JSON.stringify({
-      name: camRow.name,
-      ip_address: camRow.ip_address,
-      rtsp_url: rtspUrl,
-      enabled: Boolean(camRow.enabled),
-      zone: camRow.zone_json ? JSON.parse(camRow.zone_json) : null,
-    }),
+    body: JSON.stringify(buildAiCamPayload(camRow)),
+  })
+}
+
+async function pushAllCamerasToAi(db) {
+  let cams = []
+  try {
+    cams = db.prepare('SELECT * FROM cameras ORDER BY id ASC').all()
+  } catch {
+    cams = db.prepare('SELECT * FROM camera_configs').all()
+  }
+  if (!cams.length) {
+    cams = db.prepare('SELECT * FROM camera_configs').all()
+  }
+  return aiFetch('/internal/cameras/sync', {
+    method: 'POST',
+    body: JSON.stringify({ cameras: cams.map(buildAiCamPayload) }),
   })
 }
 
 async function syncAllToAi(db, internalSecret) {
   const sRes = await pushSettingsToAi(db, internalSecret)
   if (!sRes.ok) return sRes
-  const cams = db.prepare('SELECT * FROM camera_configs').all()
-  for (const c of cams) {
-    await pushCameraConfigToAi(c)
-  }
+  await pushAllCamerasToAi(db)
   return pushTemplatesToAi(db)
 }
 
@@ -189,5 +223,6 @@ module.exports = {
   pushSettingsToAi,
   pushTemplatesToAi,
   pushCameraConfigToAi,
+  pushAllCamerasToAi,
   syncAllToAi,
 }

@@ -349,10 +349,11 @@ class FaceEngine:
 
 
 class CameraTracker:
-    """Per-camera multi-person face tracker with temporal consistency, cooldown, and unknown deduplication."""
+    """Per-camera multi-person two-stage (ByteTrack-inspired) face tracker with temporal consistency & deduplication."""
 
-    def __init__(self, camera_role: str):
+    def __init__(self, camera_role: str, camera_uid: str = None):
         self.camera_role = camera_role
+        self.camera_uid = camera_uid or camera_role
         self.tracks = {}  # track_id -> dict
         self.cooldowns = {}  # roll -> last_emitted_ts
         self.track_seq = 0
@@ -360,7 +361,13 @@ class CameraTracker:
 
     def _next_track_id(self) -> str:
         self.track_seq += 1
-        prefix = 'ENT' if self.camera_role == 'entry' else 'EXT'
+        if self.camera_role == 'entry':
+            prefix = 'ENT'
+        elif self.camera_role == 'exit':
+            prefix = 'EXT'
+        else:
+            clean = ''.join(ch for ch in str(self.camera_uid).upper() if ch.isalnum())[:6] or 'CAM'
+            prefix = clean
         return f'{prefix}-T{self.track_seq:04d}'
 
     def reset(self):
@@ -389,19 +396,24 @@ class CameraTracker:
         if settings.get('enhance_low_light', True) and lighting_status == 'low_light':
             proc_img, enhanced_applied = enhance_low_light_frame(img, luma, low_luma_th)
 
-        faces = engine.detect_faces(proc_img, min_score=float(settings.get('min_face_score', 0.72)))
+        min_score = float(settings.get('min_face_score', 0.72))
+        recovery_score = max(0.45, min(min_score - 0.18, 0.56))
+        raw_faces = engine.detect_faces(proc_img, min_score=recovery_score)
         ih, iw = proc_img.shape[:2]
 
         # Optional doorway zone filter (normalized x1,y1,x2,y2)
         if zone and all(k in zone for k in ('x1', 'y1', 'x2', 'y2')):
             zx1, zy1, zx2, zy2 = zone['x1'] * iw, zone['y1'] * ih, zone['x2'] * iw, zone['y2'] * ih
             zone_faces = []
-            for f in faces:
+            for f in raw_faces:
                 cx = f[0] + f[2] / 2.0
                 cy = f[1] + f[3] / 2.0
                 if zx1 <= cx <= zx2 and zy1 <= cy <= zy2:
                     zone_faces.append(f)
-            faces = zone_faces
+            raw_faces = zone_faces
+
+        faces = [f for f in raw_faces if len(f) < 15 or float(f[14]) >= min_score]
+        low_faces = [f for f in raw_faces if len(f) >= 15 and float(f[14]) < min_score]
 
         # Map detected faces back to full-resolution frame when available so SFace & quality run on native pixels
         eval_img = full_img if full_img is not None else proc_img
@@ -543,8 +555,37 @@ class CameraTracker:
                     'liveness_flag': tr['liveness_flag'],
                 })
 
+            # Stage 2 (ByteTrack-style occlusion recovery): associate low-score detections to unmatched active tracks ONLY
+            diag = max((eiw ** 2 + eih ** 2) ** 0.5, 1.0)
+            for det_face in low_faces:
+                if inv_scale != 1.0:
+                    face = det_face.copy()
+                    face[:14] = face[:14] * inv_scale
+                else:
+                    face = det_face
+                lb = [int(max(0, round(v))) for v in face[:4]]
+                lcx, lcy = lb[0] + lb[2] / 2.0, lb[1] + lb[3] / 2.0
+                best_tid = None
+                best_spatial = 0.0
+                for tid, tr in self.tracks.items():
+                    if tid in used_tracks:
+                        continue
+                    iou = bbox_iou(lb, tr['bbox'])
+                    tcx, tcy = tr['bbox'][0] + tr['bbox'][2] / 2.0, tr['bbox'][1] + tr['bbox'][3] / 2.0
+                    dist_norm = (((lcx - tcx) ** 2 + (lcy - tcy) ** 2) ** 0.5) / diag
+                    spatial = iou if iou > 0.2 else max(0.0, 1.0 - dist_norm * 7.0) * 0.4
+                    if (iou >= 0.25 or dist_norm < 0.09) and spatial > best_spatial:
+                        best_spatial = spatial
+                        best_tid = tid
+                if best_tid is not None:
+                    used_tracks.add(best_tid)
+                    tr = self.tracks[best_tid]
+                    tr['bbox'] = tuple(lb)
+                    tr['last_seen'] = now
+
             # Evaluate tracks for confirmed attendance or unknown events
             emitted_events = []
+            event_type_val = self.camera_role if self.camera_role in ('entry', 'exit') else 'observation'
             for tid, tr in self.tracks.items():
                 if tr['usable_observations'] < confirm_frames:
                     continue
@@ -570,8 +611,9 @@ class CameraTracker:
                     tr['emitted_roll'] = best_roll
                     emitted_events.append({
                         'event_uid': str(uuid.uuid4()),
+                        'camera_uid': self.camera_uid,
                         'camera_role': self.camera_role,
-                        'event_type': self.camera_role,  # Strict invariant: entry->entry, exit->exit
+                        'event_type': event_type_val,
                         'is_unknown': False,
                         'roll': best_roll,
                         'name': meta['name'],
@@ -590,8 +632,9 @@ class CameraTracker:
                         tr['last_heartbeat'] = now
                         emitted_events.append({
                             'event_uid': tr['unknown_uid'],
+                            'camera_uid': self.camera_uid,
                             'camera_role': self.camera_role,
-                            'event_type': self.camera_role,
+                            'event_type': event_type_val,
                             'is_unknown': True,
                             'unknown_action': 'create',
                             'track_id': tid,
@@ -606,8 +649,9 @@ class CameraTracker:
                         tr['last_heartbeat'] = now
                         emitted_events.append({
                             'event_uid': tr['unknown_uid'],
+                            'camera_uid': self.camera_uid,
                             'camera_role': self.camera_role,
-                            'event_type': self.camera_role,
+                            'event_type': event_type_val,
                             'is_unknown': True,
                             'unknown_action': 'update',
                             'track_id': tid,

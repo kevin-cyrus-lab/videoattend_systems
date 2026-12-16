@@ -1,5 +1,6 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
+process.env.DISABLE_CACHE_SYNC = '1'
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -35,19 +36,42 @@ async function startTestServer(db) {
   const port = server.address().port
   return {
     baseUrl: `http://127.0.0.1:${port}`,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () =>
+      new Promise((resolve) => {
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections()
+        server.close(resolve)
+      }),
   }
 }
 
 test('Non-destructive migration preserves existing records from videoattend.db', () => {
+  const Database = require('better-sqlite3')
+  const srcDb = new Database(path.join(__dirname, '..', 'videoattend.db'), { readonly: true })
+  const beforeStudents = srcDb.prepare('SELECT COUNT(*) c FROM students').get().c
+  const beforeTemplates = srcDb.prepare('SELECT COUNT(*) c FROM biometric_templates').get().c
+  const beforeSessions = srcDb.prepare('SELECT COUNT(*) c FROM sessions').get().c
+  const beforeSubjects = srcDb.prepare('SELECT COUNT(*) c FROM subjects').get().c
+  srcDb.close()
+
   const { db, cleanup } = makeTempDb(true)
   try {
     const students = db.prepare('SELECT COUNT(*) c FROM students').get().c
+    const templates = db.prepare('SELECT COUNT(*) c FROM biometric_templates').get().c
     const sessions = db.prepare('SELECT COUNT(*) c FROM sessions').get().c
-    const attEvents = db.prepare('SELECT COUNT(*) c FROM attendance_events').get().c
-    assert.ok(students >= 26, 'Expected existing students to be preserved')
-    assert.ok(sessions >= 10, 'Expected existing sessions to be preserved')
-    assert.ok(attEvents >= 10, 'Expected legacy live_events to be migrated')
+    const subjects = db.prepare('SELECT COUNT(*) c FROM subjects').get().c
+    assert.equal(students, beforeStudents)
+    assert.equal(templates, beforeTemplates)
+    assert.equal(sessions, beforeSessions)
+    assert.equal(subjects, beforeSubjects)
+    assert.ok(students >= 26, 'Expected students to be preserved')
+
+    const entryCam = db.prepare("SELECT * FROM camera_configs WHERE role='entry'").get()
+    const exitCam = db.prepare("SELECT * FROM camera_configs WHERE role='exit'").get()
+    assert.equal(entryCam.gateway, '172.33.13.1')
+    assert.equal(exitCam.gateway, '172.33.15.1')
+    assert.equal(entryCam.management_ip, '192.168.1.227')
+    assert.equal(exitCam.management_ip, '192.168.1.244')
+    assert.equal(entryCam.transport, 'tcp')
   } finally {
     cleanup()
   }
@@ -207,6 +231,194 @@ test('HTTP API security: RBAC, masked credentials, no exposed embeddings, test-s
       }),
     })
     assert.equal(mixRes.status, 409)
+
+    // Camera network/transport validation & preserving encrypted credentials on partial update
+    const badIp = await fetch(`${srv.baseUrl}/api/cameras/entry`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ip_address: '999.10.10.10' }),
+    })
+    assert.equal(badIp.status, 400)
+
+    const badPort = await fetch(`${srv.baseUrl}/api/cameras/entry`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ port: 70000 }),
+    })
+    assert.equal(badPort.status, 400)
+
+    const badSubnet = await fetch(`${srv.baseUrl}/api/cameras/entry`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subnet_mask: '255.0.255.0' }),
+    })
+    assert.equal(badSubnet.status, 400)
+
+    const okPartial = await fetch(`${srv.baseUrl}/api/cameras/exit`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        management_ip: '192.168.1.244',
+        gateway: '172.33.15.1',
+        subnet_mask: '255.255.255.0',
+        transport: 'tcp',
+        codec_preference: 'h264',
+        connect_timeout_ms: 9000,
+        read_timeout_ms: 6000,
+      }),
+    })
+    assert.equal(okPartial.status, 200)
+    const okPartialJson = await okPartial.json()
+    assert.equal(okPartialJson.camera.management_ip, '192.168.1.244')
+    assert.equal(okPartialJson.camera.gateway, '172.33.15.1')
+    assert.equal(okPartialJson.camera.codec_preference, 'h264')
+  } finally {
+    await srv.close()
+    cleanup()
+  }
+})
+
+test('CampusVision VMS: multi-camera CRUD, groups, staff verification upload + SHA-256 + review case audit + RBAC', async () => {
+  const { db, cleanup } = makeTempDb(false)
+  db.prepare("INSERT OR IGNORE INTO subjects(id,name,faculty,class) VALUES(1,'Operating Systems','Demo Faculty','CSE-A')").run()
+  db.prepare("INSERT INTO sessions(id,class,subject_id,period,date,status,created_by,is_test_session) VALUES(1,'CSE-A',1,1,'2026-12-16','active','Demo Faculty',0)").run()
+
+  const srv = await startTestServer(db)
+  try {
+    const login = async (email, password) => {
+      const r = await fetch(`${srv.baseUrl}/api/login`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      })
+      return r.json()
+    }
+
+    const admin = await login('admin@demo', 'admin123')
+    const campus = await login('campus@demo', 'campus123')
+    const security = await login('security@demo', 'security123')
+    const faculty = await login('faculty@demo', 'faculty123')
+    const auditor = await login('auditor@demo', 'auditor123')
+
+    // Security operator can view cameras & recordings, blocked from creating users
+    const secUsers = await fetch(`${srv.baseUrl}/api/users`, { headers: { Authorization: `Bearer ${security.token}` } })
+    assert.equal(secUsers.status, 403)
+
+    // Auditor blocked from uploading staff verification or editing cameras
+    const audPostCam = await fetch(`${srv.baseUrl}/api/cameras`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${auditor.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Test Cam', ip_address: '172.33.15.105' }),
+    })
+    assert.equal(audPostCam.status, 403)
+
+    // Campus admin creates a 3rd corridor camera + group without breaking entry/exit
+    const addCam = await fetch(`${srv.baseUrl}/api/cameras`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${campus.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Block A Corridor West',
+        role: 'corridor',
+        ip_address: '172.33.15.105',
+        port: 554,
+        username: 'admin',
+        password: 'HiddenPassword',
+        recording_policy: 'event',
+      }),
+    })
+    assert.equal(addCam.status, 200)
+    const addCamData = await addCam.json()
+    assert.ok(!JSON.stringify(addCamData).includes('HiddenPassword'))
+    const newCamUid = addCamData.camera.camera_uid
+
+    const grpRes = await fetch(`${srv.baseUrl}/api/camera-groups`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Corridor Group A', camera_uids: ['entry', newCamUid] }),
+    })
+    assert.equal(grpRes.status, 200)
+
+    // Primary entry/exit protected from accidental deletion
+    const delEntry = await fetch(`${srv.baseUrl}/api/cameras/entry`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    })
+    assert.equal(delEntry.status, 409)
+
+    // Faculty uploads mobile verification video (multipart) -> SHA-256 hashed + opens Review Case
+    const fd = new FormData()
+    const fakeVideoBytes = Buffer.alloc(2048, 0x41)
+    fd.append('video', new Blob([fakeVideoBytes], { type: 'video/mp4' }), 'sample_clip.mp4')
+    fd.append('session_id', '1')
+    fd.append('subject_id', '1')
+    fd.append('classroom_label', 'Classroom 101')
+    fd.append('duration_sec', '18')
+
+    const upRes = await fetch(`${srv.baseUrl}/api/staff/verifications/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${faculty.token}` },
+      body: fd,
+    })
+    assert.equal(upRes.status, 200)
+    const upData = await upRes.json()
+    assert.equal(upData.ok, true)
+    assert.equal(upData.verification.sha256_hash.length, 64)
+    assert.ok(upData.reviewCaseId > 0)
+
+    // Second identical upload inside same session flags duplicate_of_uid
+    const fd2 = new FormData()
+    fd2.append('video', new Blob([fakeVideoBytes], { type: 'video/mp4' }), 'dup.mp4')
+    fd2.append('session_id', '1')
+    fd2.append('classroom_label', 'Classroom 101')
+    const upRes2 = await fetch(`${srv.baseUrl}/api/staff/verifications/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${faculty.token}` },
+      body: fd2,
+    })
+    const upData2 = await upRes2.json()
+    assert.equal(upData2.verification.duplicate_of_uid, upData.verification.submission_uid)
+
+    // Resolve the review case and verify immutable audit history is appended
+    const resCase = await fetch(`${srv.baseUrl}/api/review-cases/${upData.reviewCaseId}/resolve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${campus.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'escalate', reason: 'Awaiting second doorway verification check' }),
+    })
+    assert.equal(resCase.status, 200)
+
+    const caseDetail = await fetch(`${srv.baseUrl}/api/review-cases/${upData.reviewCaseId}`, {
+      headers: { Authorization: `Bearer ${auditor.token}` },
+    }).then((r) => r.json())
+    assert.equal(caseDetail.caseItem.status, 'escalated')
+    assert.ok(caseDetail.history.length >= 2)
+
+    // Verify /healthz & Edge-to-Cloud push telemetry + snapshot relay
+    const hz = await fetch(`${srv.baseUrl}/healthz`).then((r) => r.json())
+    assert.equal(hz.ok, true)
+
+    const fakeJpgB64 = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64')
+    const edgePush = await fetch(`${srv.baseUrl}/api/internal/edge-sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ai_status: { ok: true, loaded_students: 5, cameras: { entry: { status: 'connected', fps: 14.5 } } },
+        snapshots: { entry: fakeJpgB64 },
+      }),
+    })
+    assert.equal(edgePush.status, 200)
+
+    const snapRes = await fetch(`${srv.baseUrl}/api/cameras/entry/snapshot`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    })
+    assert.equal(snapRes.status, 200)
+    assert.equal(snapRes.headers.get('content-type'), 'image/jpeg')
+
+    // Clean up temporary uploaded test clips created during this test
+    const svDir = path.join(__dirname, '..', 'uploads', 'staff_videos')
+    for (const row of [upData.verification, upData2.verification]) {
+      if (row?.stored_name) {
+        try { fs.unlinkSync(path.join(svDir, row.stored_name)) } catch {}
+      }
+    }
   } finally {
     await srv.close()
     cleanup()

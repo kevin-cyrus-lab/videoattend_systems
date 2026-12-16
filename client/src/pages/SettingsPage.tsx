@@ -10,12 +10,52 @@ type Props = {
   onUpdated: () => void
 }
 
+type CameraFormState = {
+  name: string
+  management_ip: string
+  ip_address: string
+  port: string
+  stream_path: string
+  username: string
+  password: string
+  subnet_mask: string
+  gateway: string
+  transport: string
+  codec_preference: string
+  connect_timeout_ms: string
+  read_timeout_ms: string
+  enabled: boolean
+  rtsp_url: string
+}
+
+function buildFormFromCam(cam: CameraConfigItem | undefined, role: 'entry' | 'exit'): CameraFormState {
+  return {
+    name: cam?.name || (role === 'entry' ? 'Entry Camera' : 'Exit Camera'),
+    management_ip: cam?.management_ip || (role === 'entry' ? '192.168.1.227' : '192.168.1.244'),
+    ip_address: cam?.ip_address || (role === 'entry' ? '172.33.15.101' : '172.33.15.102'),
+    port: String(cam?.port || 554),
+    stream_path: cam?.stream_path || '/stream1',
+    username: '',
+    password: '',
+    subnet_mask: cam?.subnet_mask || '255.255.255.0',
+    gateway: cam?.gateway || (role === 'entry' ? '172.33.13.1' : '172.33.15.1'),
+    transport: cam?.transport || 'tcp',
+    codec_preference: cam?.codec_preference || 'auto',
+    connect_timeout_ms: String(cam?.connect_timeout_ms || 8000),
+    read_timeout_ms: String(cam?.read_timeout_ms || 5000),
+    enabled: cam ? Boolean(cam.enabled) : true,
+    rtsp_url: '',
+  }
+}
+
 export default function SettingsPage({ token, isAdmin, cameras, onUpdated }: Props) {
   const [settings, setSettings] = useState<Record<string, string>>({})
-  const [entryUrl, setEntryUrl] = useState('')
-  const [exitUrl, setExitUrl] = useState('')
-  const [entryName, setEntryName] = useState('Entry Camera')
-  const [exitName, setExitName] = useState('Exit Camera')
+  const entryCam = cameras.find((c) => c.role === 'entry')
+  const exitCam = cameras.find((c) => c.role === 'exit')
+
+  const [entryForm, setEntryForm] = useState<CameraFormState>(() => buildFormFromCam(entryCam, 'entry'))
+  const [exitForm, setExitForm] = useState<CameraFormState>(() => buildFormFromCam(exitCam, 'exit'))
+  const [syncedCamKeys, setSyncedCamKeys] = useState('')
   const [testResult, setTestResult] = useState<TestScenarioResponse | null>(null)
   const [msg, setMsg] = useState('')
 
@@ -24,6 +64,18 @@ export default function SettingsPage({ token, isAdmin, cameras, onUpdated }: Pro
       .then((d) => setSettings(d.settings || {}))
       .catch(() => {})
   }, [token])
+
+  useEffect(() => {
+    const sig = `${entryCam?.ip_address}:${entryCam?.gateway}:${exitCam?.ip_address}:${exitCam?.gateway}`
+    if (sig !== syncedCamKeys && (entryCam || exitCam)) {
+      const t = setTimeout(() => {
+        if (entryCam) setEntryForm(buildFormFromCam(entryCam, 'entry'))
+        if (exitCam) setExitForm(buildFormFromCam(exitCam, 'exit'))
+        setSyncedCamKeys(sig)
+      }, 0)
+      return () => clearTimeout(t)
+    }
+  }, [entryCam, exitCam, syncedCamKeys])
 
   async function saveThresholds() {
     setMsg('')
@@ -38,15 +90,32 @@ export default function SettingsPage({ token, isAdmin, cameras, onUpdated }: Pro
 
   async function saveCamera(role: 'entry' | 'exit') {
     setMsg('')
-    const url = role === 'entry' ? entryUrl : exitUrl
-    const name = role === 'entry' ? entryName : exitName
+    const f = role === 'entry' ? entryForm : exitForm
+    const setF = role === 'entry' ? setEntryForm : setExitForm
     try {
+      const body: Record<string, unknown> = {
+        name: f.name,
+        management_ip: f.management_ip,
+        ip_address: f.ip_address,
+        port: Number(f.port),
+        stream_path: f.stream_path,
+        subnet_mask: f.subnet_mask,
+        gateway: f.gateway,
+        transport: f.transport,
+        codec_preference: f.codec_preference,
+        connect_timeout_ms: Number(f.connect_timeout_ms),
+        read_timeout_ms: Number(f.read_timeout_ms),
+        enabled: f.enabled,
+      }
+      if (f.username.trim()) body.username = f.username.trim()
+      if (f.password) body.password = f.password
+      if (f.rtsp_url.trim()) body.rtsp_url = f.rtsp_url.trim()
+
       await apiFetch(`/cameras/${role}`, token, {
         method: 'PUT',
-        body: JSON.stringify({ name, ...(url.trim() ? { rtsp_url: url.trim() } : {}) }),
+        body: JSON.stringify(body),
       })
-      if (role === 'entry') setEntryUrl('')
-      else setExitUrl('')
+      setF({ ...f, password: '', rtsp_url: '' })
       setMsg(`${role.toUpperCase()} camera configuration encrypted & saved.`)
       onUpdated()
     } catch (err) {
@@ -67,8 +136,103 @@ export default function SettingsPage({ token, isAdmin, cameras, onUpdated }: Pro
     }
   }
 
-  const entryCam = cameras.find((c) => c.role === 'entry')
-  const exitCam = cameras.find((c) => c.role === 'exit')
+  const renderCameraCard = (role: 'entry' | 'exit', cam: CameraConfigItem | undefined, form: CameraFormState, setForm: (v: CameraFormState) => void) => (
+    <div className="panel" style={{ borderTop: `3px solid ${role === 'entry' ? '#059669' : '#d97706'}` }}>
+      <div className="panel-header">
+        <h3 className="panel-title">
+          {role === 'entry' ? 'Entry Camera Configuration' : 'Exit Camera Configuration'}
+        </h3>
+        <span className={`badge ${role === 'entry' ? 'badge-ok' : 'badge-warn'}`}>{role.toUpperCase()}</span>
+      </div>
+      <div className="mono" style={{ fontSize: 11, color: 'var(--dim)', marginBottom: 8 }}>
+        Active Stream: {cam?.masked_url || `rtsp://${form.ip_address}:${form.port}${form.stream_path}`}
+      </div>
+
+      <div className="grid-2" style={{ gap: 10 }}>
+        <div>
+          <label className="field-label">Camera Name</label>
+          <input disabled={!isAdmin} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+        </div>
+        <div>
+          <label className="field-label">Management Web IP (Browser UI)</label>
+          <input disabled={!isAdmin} value={form.management_ip} onChange={(e) => setForm({ ...form, management_ip: e.target.value })} />
+        </div>
+        <div>
+          <label className="field-label">RTSP Stream IP</label>
+          <input disabled={!isAdmin} value={form.ip_address} onChange={(e) => setForm({ ...form, ip_address: e.target.value })} />
+        </div>
+        <div>
+          <label className="field-label">RTSP Port</label>
+          <input disabled={!isAdmin} type="number" value={form.port} onChange={(e) => setForm({ ...form, port: e.target.value })} />
+        </div>
+        <div>
+          <label className="field-label">RTSP Stream Path</label>
+          <input disabled={!isAdmin} value={form.stream_path} onChange={(e) => setForm({ ...form, stream_path: e.target.value })} />
+        </div>
+        <div>
+          <label className="field-label">Subnet Mask</label>
+          <input disabled={!isAdmin} value={form.subnet_mask} onChange={(e) => setForm({ ...form, subnet_mask: e.target.value })} />
+        </div>
+        <div>
+          <label className="field-label">Gateway</label>
+          <input disabled={!isAdmin} value={form.gateway} onChange={(e) => setForm({ ...form, gateway: e.target.value })} />
+        </div>
+        <div>
+          <label className="field-label">Stream Transport</label>
+          <select disabled={!isAdmin} value={form.transport} onChange={(e) => setForm({ ...form, transport: e.target.value })}>
+            <option value="tcp">TCP (Recommended)</option>
+            <option value="udp">UDP</option>
+          </select>
+        </div>
+        <div>
+          <label className="field-label">Codec Preference</label>
+          <select disabled={!isAdmin} value={form.codec_preference} onChange={(e) => setForm({ ...form, codec_preference: e.target.value })}>
+            <option value="auto">Auto (Detect SDP)</option>
+            <option value="h264">H.264 (Recommended Baseline)</option>
+            <option value="h265">H.265 / HEVC</option>
+          </select>
+        </div>
+        <div>
+          <label className="field-label">Camera Enabled</label>
+          <select disabled={!isAdmin} value={form.enabled ? 'true' : 'false'} onChange={(e) => setForm({ ...form, enabled: e.target.value === 'true' })}>
+            <option value="true">Enabled</option>
+            <option value="false">Disabled</option>
+          </select>
+        </div>
+        <div>
+          <label className="field-label">Connect Timeout (ms)</label>
+          <input disabled={!isAdmin} type="number" value={form.connect_timeout_ms} onChange={(e) => setForm({ ...form, connect_timeout_ms: e.target.value })} />
+        </div>
+        <div>
+          <label className="field-label">Read Timeout (ms)</label>
+          <input disabled={!isAdmin} type="number" value={form.read_timeout_ms} onChange={(e) => setForm({ ...form, read_timeout_ms: e.target.value })} />
+        </div>
+        <div>
+          <label className="field-label">RTSP Username (blank = keep)</label>
+          <input disabled={!isAdmin} placeholder="Optional username" value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} />
+        </div>
+        <div>
+          <label className="field-label">RTSP Password (blank = keep)</label>
+          <input disabled={!isAdmin} type="password" placeholder="Optional password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} />
+        </div>
+      </div>
+
+      <label className="field-label">Or Paste Full RTSP URL Override (optional)</label>
+      <input
+        disabled={!isAdmin}
+        type="password"
+        placeholder={`rtsp://username:password@${form.ip_address}:${form.port}${form.stream_path}`}
+        value={form.rtsp_url}
+        onChange={(e) => setForm({ ...form, rtsp_url: e.target.value })}
+      />
+
+      {isAdmin && (
+        <button className="btn btn-primary" style={{ marginTop: 10 }} onClick={() => { void saveCamera(role) }}>
+          <Save size={13} /> Save {role === 'entry' ? 'Entry' : 'Exit'} Camera
+        </button>
+      )}
+    </div>
+  )
 
   return (
     <div>
@@ -81,55 +245,8 @@ export default function SettingsPage({ token, isAdmin, cameras, onUpdated }: Pro
       {msg && <div className="panel" style={{ padding: '10px 14px', borderColor: '#818cf8', background: '#eef2ff' }}>{msg}</div>}
 
       <div className="grid-2">
-        <div className="panel">
-          <div className="panel-header">
-            <h3 className="panel-title">Entry Camera Configuration (172.33.15.101)</h3>
-            <span className="badge badge-ok">ENTRY</span>
-          </div>
-          <div className="mono" style={{ fontSize: 11, color: '#94a3b8', marginBottom: 8 }}>
-            Current: {entryCam?.masked_url || 'rtsp://****@172.33.15.101:554/stream1'}
-          </div>
-          <label className="field-label">Camera Name</label>
-          <input disabled={!isAdmin} value={entryName} onChange={(e) => setEntryName(e.target.value)} />
-          <label className="field-label">New RTSP URL (leave blank to keep existing encrypted credentials)</label>
-          <input
-            disabled={!isAdmin}
-            type="password"
-            placeholder="rtsp://username:password@172.33.15.101:554/stream1"
-            value={entryUrl}
-            onChange={(e) => setEntryUrl(e.target.value)}
-          />
-          {isAdmin && (
-            <button className="btn btn-primary" style={{ marginTop: 10 }} onClick={() => { void saveCamera('entry') }}>
-              <Save size={13} /> Save Entry Camera
-            </button>
-          )}
-        </div>
-
-        <div className="panel">
-          <div className="panel-header">
-            <h3 className="panel-title">Exit Camera Configuration (172.33.15.102)</h3>
-            <span className="badge badge-warn">EXIT</span>
-          </div>
-          <div className="mono" style={{ fontSize: 11, color: '#94a3b8', marginBottom: 8 }}>
-            Current: {exitCam?.masked_url || 'rtsp://****@172.33.15.102:554/stream1'}
-          </div>
-          <label className="field-label">Camera Name</label>
-          <input disabled={!isAdmin} value={exitName} onChange={(e) => setExitName(e.target.value)} />
-          <label className="field-label">New RTSP URL (leave blank to keep existing encrypted credentials)</label>
-          <input
-            disabled={!isAdmin}
-            type="password"
-            placeholder="rtsp://username:password@172.33.15.102:554/stream1"
-            value={exitUrl}
-            onChange={(e) => setExitUrl(e.target.value)}
-          />
-          {isAdmin && (
-            <button className="btn btn-primary" style={{ marginTop: 10 }} onClick={() => { void saveCamera('exit') }}>
-              <Save size={13} /> Save Exit Camera
-            </button>
-          )}
-        </div>
+        {renderCameraCard('entry', entryCam, entryForm, setEntryForm)}
+        {renderCameraCard('exit', exitCam, exitForm, setExitForm)}
       </div>
 
       <div className="panel">
@@ -194,10 +311,10 @@ export default function SettingsPage({ token, isAdmin, cameras, onUpdated }: Pro
       {isAdmin && settings.test_mode_enabled === 'true' && (
         <div className="panel" style={{ borderColor: 'rgba(6, 182, 212, 0.4)' }}>
           <div className="panel-header">
-            <h3 className="panel-title"><FlaskConical size={15} color="#22d3ee" /> Safe Isolated Test Mode</h3>
+            <h3 className="panel-title"><FlaskConical size={15} color="#0891b2" /> Safe Isolated Test Mode</h3>
             <span className="badge badge-info">TEST MODE ACTIVE</span>
           </div>
-          <p style={{ fontSize: 12, color: '#94a3b8' }}>
+          <p style={{ fontSize: 12, color: 'var(--muted)' }}>
             Test Mode creates isolated <span className="mono">is_test_session=1</span> sessions and never contaminates real classroom attendance records.
           </p>
           <button className="btn btn-primary" onClick={() => { void runTestScenario() }}>

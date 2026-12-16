@@ -1,8 +1,48 @@
 import { useEffect, useRef, useState } from 'react'
 
-export const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:3000/api'
-export const WS_BASE = import.meta.env.VITE_WS_URL || 'ws://localhost:3000/ws'
-export const PHOTO_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:3000/api').replace(/\/api$/, '') + '/photos'
+function resolveApiBase(): string {
+  const envUrl = import.meta.env.VITE_API_URL as string | undefined
+  if (envUrl && envUrl.trim()) return envUrl.replace(/\/+$/, '')
+  if (typeof window === 'undefined') return 'http://localhost:3000/api'
+  if (window.location.port === '5173') {
+    return `${window.location.protocol}//${window.location.hostname || 'localhost'}:3000/api`
+  }
+  // Same-origin production deployment (Google Cloud Run / Render Web Service)
+  return `${window.location.origin}/api`
+}
+
+function resolveWsBase(apiBase: string): string {
+  const envWs = import.meta.env.VITE_WS_URL as string | undefined
+  if (envWs && envWs.trim()) return envWs.replace(/\/+$/, '')
+  return apiBase.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:').replace(/\/api$/, '') + '/ws'
+}
+
+export const API_BASE = resolveApiBase()
+export const WS_BASE = resolveWsBase(API_BASE)
+export const PHOTO_BASE = API_BASE.replace(/\/api$/, '') + '/photos'
+
+export function mediaStreamUrl(camUid: string, ticket: string, width = 720): string {
+  return `${API_BASE}/cameras/${encodeURIComponent(camUid)}/stream?ticket=${encodeURIComponent(ticket)}&width=${width}`
+}
+
+export function mediaSnapshotUrl(camUid: string, ticket: string, width = 720): string {
+  return `${API_BASE}/cameras/${encodeURIComponent(camUid)}/snapshot?ticket=${encodeURIComponent(ticket)}&width=${width}`
+}
+
+export function recordingVideoUrl(id: number | string, ticket: string): string {
+  return `${API_BASE}/recordings/${encodeURIComponent(String(id))}/media?ticket=${encodeURIComponent(ticket)}`
+}
+
+export function staffEvidenceVideoUrl(id: number | string, ticket: string): string {
+  return `${API_BASE}/staff/verifications/${encodeURIComponent(String(id))}/video?ticket=${encodeURIComponent(ticket)}`
+}
+
+export function hasPerm(user: { role?: string; permissions?: string[] } | null, perm: string): boolean {
+  if (!user) return false
+  if (user.role === 'admin' || user.role === 'super_admin') return true
+  if (Array.isArray(user.permissions)) return user.permissions.includes(perm)
+  return false
+}
 
 export type { User } from './types'
 

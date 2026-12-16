@@ -1,0 +1,9 @@
+{
+  "name": "CampusVision VMS & Attendance",
+  "short_name": "CampusVision",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090b0f",
+  "theme_color": "#0e1218",
+  "description": "Enterprise Multi-Camera CCTV Surveillance, AI Attendance & Mobile Staff Verification Platform"
+}

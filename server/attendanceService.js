@@ -2,8 +2,17 @@ const fs = require('fs')
 const path = require('path')
 const { applyOccupancyEvent } = require('./db')
 
-const UNKNOWNS_DIR = path.join(__dirname, 'uploads', 'unknowns')
+const UPLOADS_BASE = process.env.DATA_DIR ? path.join(process.env.DATA_DIR, 'uploads') : path.join(__dirname, 'uploads')
+const PHOTOS_DIR = path.join(UPLOADS_BASE, 'photos')
+const TEST_VIDEOS_DIR = path.join(UPLOADS_BASE, 'test_videos')
+const UNKNOWNS_DIR = path.join(UPLOADS_BASE, 'unknowns')
+const STAFF_VIDEOS_DIR = path.join(UPLOADS_BASE, 'staff_videos')
+const RECORDINGS_DIR = path.join(UPLOADS_BASE, 'recordings')
+fs.mkdirSync(PHOTOS_DIR, { recursive: true })
+fs.mkdirSync(TEST_VIDEOS_DIR, { recursive: true })
 fs.mkdirSync(UNKNOWNS_DIR, { recursive: true })
+fs.mkdirSync(STAFF_VIDEOS_DIR, { recursive: true })
+fs.mkdirSync(RECORDINGS_DIR, { recursive: true })
 
 function getSetting(db, key, fallback) {
   const r = db.prepare('SELECT value FROM system_settings WHERE key=?').get(key)
@@ -77,6 +86,7 @@ function processIncomingEvent(db, payload) {
   const {
     event_uid: eventUid,
     session_id: explicitSessionId,
+    camera_uid: cameraUidRaw,
     camera_role: cameraRole,
     event_type: eventType,
     is_unknown: isUnknown,
@@ -97,14 +107,23 @@ function processIncomingEvent(db, payload) {
   } = payload
 
   const isTest = isTestRaw ? 1 : 0
+  const cameraUid = cameraUidRaw || cameraRole || 'entry'
 
-  // Enforce strict two-camera role invariant
-  if (!['entry', 'exit'].includes(cameraRole)) {
-    return { ok: false, status: 400, error: 'camera_role must be entry or exit' }
+  // Enforce strict doorway camera role invariant
+  const allowedRoles = ['entry', 'exit', 'classroom', 'corridor', 'laboratory', 'library', 'common_area', 'parking', 'other']
+  if (!allowedRoles.includes(cameraRole)) {
+    return { ok: false, status: 400, error: 'camera_role is invalid' }
   }
-  if (eventType && eventType !== cameraRole) {
+  if (cameraRole === 'entry' && eventType && eventType !== 'entry') {
     addSystemLog(db, 'warn', 'attendance', `Rejected mismatched event_type=${eventType} from camera_role=${cameraRole}`)
     return { ok: false, status: 400, error: `Camera role ${cameraRole} cannot emit ${eventType} event` }
+  }
+  if (cameraRole === 'exit' && eventType && eventType !== 'exit') {
+    addSystemLog(db, 'warn', 'attendance', `Rejected mismatched event_type=${eventType} from camera_role=${cameraRole}`)
+    return { ok: false, status: 400, error: `Camera role ${cameraRole} cannot emit ${eventType} event` }
+  }
+  if (!['entry', 'exit'].includes(cameraRole) && eventType && ['entry', 'exit'].includes(eventType)) {
+    return { ok: false, status: 400, error: `Non-doorway camera (${cameraRole}) cannot emit ${eventType} attendance events` }
   }
 
   // Locate target active session (never silently assign to an arbitrary draft/stopped session)
@@ -179,15 +198,16 @@ function processIncomingEvent(db, payload) {
     try {
       const info = db.prepare(`
         INSERT INTO unknown_detections(
-          unknown_uid, session_id, camera_role, track_id,
+          unknown_uid, session_id, camera_role, camera_uid, track_id,
           first_seen_at, last_seen_at, observation_count,
           best_confidence, detection_confidence, lighting_status,
           review_status, thumbnail_path, is_test, expires_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,'unreviewed',?,?,?)
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'unreviewed',?,?,?)
       `).run(
         uid,
         sess.id,
         cameraRole,
+        cameraUid,
         trackId || uid,
         occurredAt,
         occurredAt,
@@ -200,6 +220,30 @@ function processIncomingEvent(db, payload) {
         expiresAt
       )
       const created = db.prepare('SELECT * FROM unknown_detections WHERE id=?').get(info.lastInsertRowid)
+      // Also enqueue a corresponding review case for unknown person triage
+      try {
+        db.prepare(`
+          INSERT OR IGNORE INTO review_cases(
+            case_uid, session_id, case_type, severity, camera_uid, unknown_uid,
+            confidence, lighting_status, snapshot_path, status, created_at, updated_at, is_test
+          ) VALUES(?,?,?,?,?,?,?,?,?,'open',?,?,?)
+        `).run(
+          `rc-unk-${uid}`,
+          sess.id,
+          'unknown_person',
+          'medium',
+          cameraUid,
+          uid,
+          confidence || 0,
+          lightingStatus || 'normal',
+          thumbFilename ? `/api/unknowns/${created.id}/thumbnail` : null,
+          occurredAt,
+          occurredAt,
+          isTest
+        )
+      } catch {
+        // Non-fatal review case sync
+      }
       return {
         ok: true,
         kind: 'unknown_created',
@@ -216,6 +260,32 @@ function processIncomingEvent(db, payload) {
   const student = db.prepare('SELECT roll, name, reg_no, active FROM students WHERE roll=?').get(roll)
   if (!student || student.active === 0) {
     return { ok: false, status: 404, error: 'Student not found or inactive' }
+  }
+
+  // General non-doorway camera observation (corridor/classroom/lab) -> log without altering entry/exit ledger
+  if (!['entry', 'exit'].includes(cameraRole)) {
+    const uid = eventUid || `obs-${sess.id}-${cameraUid}-${roll}-${Date.now()}`
+    db.prepare(`
+      INSERT OR IGNORE INTO attendance_events(
+        event_uid, session_id, student_roll, student_name, reg_no,
+        camera_role, camera_uid, event_type, track_id, confidence, face_quality,
+        lighting_status, liveness_flag, event_status, occurred_at, is_test
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      uid, sess.id, roll, student.name || name, student.reg_no || regNo || '',
+      cameraRole, cameraUid, 'observation', trackId || null, confidence || 0,
+      faceQuality || 0, lightingStatus || 'normal', livenessFlag || 'unavailable',
+      'confirmed', occurredAt, isTest
+    )
+    const createdEvent = db.prepare('SELECT * FROM attendance_events WHERE event_uid=?').get(uid)
+    return {
+      ok: true,
+      kind: 'camera_observation',
+      sessionId: sess.id,
+      event: createdEvent,
+      occupancy: null,
+      summary: getSessionOccupancySummary(db, sess.id),
+    }
   }
 
   const uid = eventUid || `ev-${sess.id}-${cameraRole}-${roll}-${Date.now()}`
@@ -249,9 +319,9 @@ function processIncomingEvent(db, payload) {
     const ins = db.prepare(`
       INSERT INTO attendance_events(
         event_uid, session_id, student_roll, student_name, reg_no,
-        camera_role, event_type, track_id, confidence, face_quality,
+        camera_role, camera_uid, event_type, track_id, confidence, face_quality,
         lighting_status, liveness_flag, event_status, occurred_at, is_test
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       uid,
       sess.id,
@@ -259,6 +329,7 @@ function processIncomingEvent(db, payload) {
       student.name || name,
       student.reg_no || regNo || '',
       cameraRole,
+      cameraUid,
       cameraRole,
       trackId || null,
       confidence || 0,
@@ -272,6 +343,38 @@ function processIncomingEvent(db, payload) {
 
     const createdEvent = db.prepare('SELECT * FROM attendance_events WHERE id=?').get(ins.lastInsertRowid)
     const occ = applyOccupancyEvent(db, createdEvent)
+
+    if (eventStatus === 'needs_review' || (occ && occ.needs_review === 1)) {
+      const caseType = livenessFlag === 'suspicious_static_review'
+        ? 'static_spoof_flag'
+        : (occ && occ.needs_review === 1 ? 'entry_exit_inconsistency' : 'uncertain_recognition')
+      try {
+        db.prepare(`
+          INSERT OR IGNORE INTO review_cases(
+            case_uid, session_id, case_type, severity, camera_uid, event_uid,
+            student_roll, confidence, face_quality, lighting_status, reference_photo,
+            status, created_at, updated_at, is_test
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'open',?,?,?)
+        `).run(
+          `rc-ev-${uid}`,
+          sess.id,
+          caseType,
+          livenessFlag === 'suspicious_static_review' ? 'high' : 'medium',
+          cameraUid,
+          uid,
+          roll,
+          confidence || 0,
+          faceQuality || 0,
+          lightingStatus || 'normal',
+          db.prepare('SELECT photo FROM students WHERE roll=?').get(roll)?.photo || null,
+          occurredAt,
+          occurredAt,
+          isTest
+        )
+      } catch {
+        // Non-fatal
+      }
+    }
 
     // Keep legacy live_events / candidates synchronized for non-test sessions
     if (!isTest) {
@@ -318,11 +421,41 @@ function purgeExpiredUnknowns(db) {
     }
   }
   const res = db.prepare('DELETE FROM unknown_detections WHERE expires_at IS NOT NULL AND expires_at < ?').run(now)
+
+  // Also enforce retention on staff videos and CCTV recordings when expired
+  try {
+    const expStaff = db.prepare('SELECT id, stored_name FROM staff_verifications WHERE expires_at IS NOT NULL AND expires_at < ?').all(now)
+    for (const r of expStaff) {
+      if (r.stored_name) {
+        try { fs.unlinkSync(path.join(STAFF_VIDEOS_DIR, r.stored_name)) } catch {}
+      }
+    }
+    db.prepare('DELETE FROM staff_verifications WHERE expires_at IS NOT NULL AND expires_at < ?').run(now)
+
+    const expRec = db.prepare('SELECT id, stored_name, thumbnail_name FROM recordings WHERE expires_at IS NOT NULL AND expires_at < ? AND bookmarked=0').all(now)
+    for (const r of expRec) {
+      if (r.stored_name) {
+        try { fs.unlinkSync(path.join(RECORDINGS_DIR, r.stored_name)) } catch {}
+      }
+      if (r.thumbnail_name) {
+        try { fs.unlinkSync(path.join(RECORDINGS_DIR, r.thumbnail_name)) } catch {}
+      }
+    }
+    db.prepare('DELETE FROM recordings WHERE expires_at IS NOT NULL AND expires_at < ? AND bookmarked=0').run(now)
+  } catch {
+    // Tables might not exist during pre-migration unit tests
+  }
+
   return res.changes || 0
 }
 
 module.exports = {
+  UPLOADS_BASE,
+  PHOTOS_DIR,
+  TEST_VIDEOS_DIR,
   UNKNOWNS_DIR,
+  STAFF_VIDEOS_DIR,
+  RECORDINGS_DIR,
   getSetting,
   addSystemLog,
   getSessionOccupancySummary,
