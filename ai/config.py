@@ -9,8 +9,9 @@ ROOT_DIR = os.path.abspath(os.path.join(BASE_DIR, '..'))
 load_dotenv(os.path.join(ROOT_DIR, '.env'))
 load_dotenv(os.path.join(BASE_DIR, '.env'), override=False)
 
-PHOTOS_DIR = os.path.join(ROOT_DIR, 'server', 'uploads', 'photos')
-CACHE_FILE = os.path.join(BASE_DIR, 'students_cache.json')
+DATA_DIR = os.environ.get('DATA_DIR', '')
+PHOTOS_DIR = os.path.join(DATA_DIR, 'uploads', 'photos') if DATA_DIR else os.path.join(ROOT_DIR, 'server', 'uploads', 'photos')
+CACHE_FILE = os.path.join(DATA_DIR, 'students_cache.json') if DATA_DIR else os.path.join(BASE_DIR, 'students_cache.json')
 DET_MODEL = os.path.join(BASE_DIR, 'face_detection_yunet_2023mar.onnx')
 REC_MODEL = os.path.join(BASE_DIR, 'face_recognition_sface_2021dec.onnx')
 
@@ -36,6 +37,58 @@ DEFAULT_SETTINGS = {
     'rtsp_read_timeout_ms': int(os.environ.get('RTSP_READ_TIMEOUT_MS', '5000')),
     'rtsp_stale_frame_seconds': float(os.environ.get('RTSP_STALE_FRAME_SECONDS', '5.0')),
     'campus_timezone': os.environ.get('CAMPUS_TIMEZONE', 'Asia/Kolkata'),
+    'connection_profile': os.environ.get('CONNECTION_PROFILE', 'low_latency'),
+}
+
+CONNECTION_PROFILES = {
+    'normal': {
+        'label': 'Normal (Balanced)',
+        'buffer_size': 2,
+        'ffmpeg_flags': 'rtsp_transport;{tr}|stimeout;{us}|max_delay;500000',
+        'preview_max_width': 720,
+        'preview_jpeg_quality': 72,
+        'preview_idle_fps': 12.0,
+        'inference_interval_ms': 250,
+        'stale_frame_seconds': 5.0,
+        'backoff_initial_s': 2.0,
+        'backoff_max_s': 30.0,
+    },
+    'low_latency': {
+        'label': 'Low Latency',
+        'buffer_size': 1,
+        'ffmpeg_flags': 'rtsp_transport;{tr}|stimeout;{us}|fflags;nobuffer|flags;low_delay|max_delay;200000|reorder_queue_size;0',
+        'preview_max_width': 720,
+        'preview_jpeg_quality': 70,
+        'preview_idle_fps': 15.0,
+        'inference_interval_ms': 200,
+        'stale_frame_seconds': 3.5,
+        'backoff_initial_s': 1.5,
+        'backoff_max_s': 20.0,
+    },
+    'high_stability': {
+        'label': 'High Stability',
+        'buffer_size': 3,
+        'ffmpeg_flags': 'rtsp_transport;{tr}|stimeout;{us}|max_delay;1000000',
+        'preview_max_width': 720,
+        'preview_jpeg_quality': 72,
+        'preview_idle_fps': 10.0,
+        'inference_interval_ms': 300,
+        'stale_frame_seconds': 7.0,
+        'backoff_initial_s': 3.0,
+        'backoff_max_s': 45.0,
+    },
+    'resource_saving': {
+        'label': 'Resource Saving',
+        'buffer_size': 2,
+        'ffmpeg_flags': 'rtsp_transport;{tr}|stimeout;{us}|max_delay;500000',
+        'preview_max_width': 480,
+        'preview_jpeg_quality': 62,
+        'preview_idle_fps': 6.0,
+        'inference_interval_ms': 450,
+        'stale_frame_seconds': 6.0,
+        'backoff_initial_s': 3.0,
+        'backoff_max_s': 30.0,
+    },
 }
 
 DEFAULT_CAMERAS = {

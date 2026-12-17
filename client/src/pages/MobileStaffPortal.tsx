@@ -7,12 +7,14 @@ import {
   LogOut,
   Monitor,
   RefreshCw,
+  RotateCcw,
   Square,
   Upload,
   UserCheck,
   Video,
 } from 'lucide-react'
-import { apiFetch, formatCampusDateTime, staffEvidenceVideoUrl } from '../api'
+import { API_BASE, apiFetch, formatCampusDateTime, staffEvidenceVideoUrl } from '../api'
+import { AlertBanner, StatusBadge } from '../components/ui'
 import type {
   ClassScheduleItem,
   SessionItem,
@@ -53,14 +55,17 @@ export default function MobileStaffPortal({
   const recorderRef = useRef<MediaRecorder | null>(null)
   const chunksRef = useRef<Blob[]>([])
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const submittingRef = useRef(false)
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment')
   const [cameraReady, setCameraReady] = useState(false)
   const [recording, setRecording] = useState(false)
   const [elapsedSec, setElapsedSec] = useState(0)
   const [recordedBlob, setRecordedBlob] = useState<Blob | null>(null)
+  const [recordedFileOverride, setRecordedFileOverride] = useState<File | null>(null)
   const [recordedPreviewUrl, setRecordedPreviewUrl] = useState<string>('')
   const [uploading, setUploading] = useState(false)
+  const [uploadPct, setUploadPct] = useState(0)
   const [uploadResult, setUploadResult] = useState<StaffVerificationItem | null>(null)
   const [err, setErr] = useState('')
   const [msg, setMsg] = useState('')
@@ -94,7 +99,17 @@ export default function MobileStaffPortal({
   }, [loadData])
 
   const stopCameraStream = useCallback(() => {
-    if (timerRef.current) clearInterval(timerRef.current)
+    if (timerRef.current) {
+      clearInterval(timerRef.current)
+      timerRef.current = null
+    }
+    if (recorderRef.current && recorderRef.current.state === 'recording') {
+      try {
+        recorderRef.current.stop()
+      } catch {
+        // Ignore inactive recorder stop
+      }
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop())
       streamRef.current = null
@@ -103,24 +118,34 @@ export default function MobileStaffPortal({
     setRecording(false)
   }, [])
 
+  function switchTab(nextTab: MobileTab) {
+    if (nextTab !== 'record') {
+      stopCameraStream()
+    }
+    setTab(nextTab)
+  }
+
   useEffect(() => {
     return () => {
-      stopCameraStream()
+      if (timerRef.current) clearInterval(timerRef.current)
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop())
+      }
       if (recordedPreviewUrl) URL.revokeObjectURL(recordedPreviewUrl)
     }
-  }, [stopCameraStream, recordedPreviewUrl])
+  }, [recordedPreviewUrl])
 
-  async function initCamera() {
+  async function initCamera(targetFacing = facingMode) {
     setErr('')
     stopCameraStream()
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setErr('Browser camera API unavailable on non-HTTPS origin. Use the file video picker below.')
+      setErr('Browser camera API unavailable on non-HTTPS origin. Use the mobile video file picker below.')
       return
     }
     try {
       const media = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false, // Privacy rule: audio disabled by default
+        video: { facingMode: targetFacing, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false, // Institutional policy: audio disabled by default
       })
       streamRef.current = media
       setCameraReady(true)
@@ -133,11 +158,13 @@ export default function MobileStaffPortal({
   }
 
   function startRecording() {
-    if (!streamRef.current) return
+    if (!streamRef.current || recording) return
     setErr('')
+    setMsg('')
     setUploadResult(null)
     if (recordedPreviewUrl) URL.revokeObjectURL(recordedPreviewUrl)
     setRecordedBlob(null)
+    setRecordedFileOverride(null)
     setRecordedPreviewUrl('')
     chunksRef.current = []
 
@@ -157,7 +184,10 @@ export default function MobileStaffPortal({
       setRecordedBlob(blob)
       setRecordedPreviewUrl(URL.createObjectURL(blob))
       setRecording(false)
-      if (timerRef.current) clearInterval(timerRef.current)
+      if (timerRef.current) {
+        clearInterval(timerRef.current)
+        timerRef.current = null
+      }
     }
     rec.start(500)
     setElapsedSec(0)
@@ -179,10 +209,42 @@ export default function MobileStaffPortal({
     }
   }
 
+  function uploadFormWithProgress(fd: FormData): Promise<{ ok: boolean; verification: StaffVerificationItem }> {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', `${API_BASE}/staff/verifications/upload`)
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          setUploadPct(Math.round((ev.loaded / ev.total) * 100))
+        }
+      }
+      xhr.onload = () => {
+        try {
+          const parsed = JSON.parse(xhr.responseText || '{}') as { ok?: boolean; verification?: StaffVerificationItem; error?: string }
+          if (xhr.status >= 200 && xhr.status < 300 && parsed.verification) {
+            resolve({ ok: Boolean(parsed.ok), verification: parsed.verification })
+          } else {
+            reject(new Error(parsed.error || `Upload failed (${xhr.status})`))
+          }
+        } catch {
+          reject(new Error(`Upload failed (${xhr.status})`))
+        }
+      }
+      xhr.onerror = () => reject(new Error('Network interrupted during upload. Clip is kept locally so you can safely retry.'))
+      xhr.send(fd)
+    })
+  }
+
   async function submitRecordedEvidence(overrideFile?: File) {
-    const fileToSend = overrideFile || (recordedBlob ? new File([recordedBlob], `classroom_evidence_${Date.now()}.webm`, { type: recordedBlob.type || 'video/webm' }) : null)
+    if (submittingRef.current) return
+    const targetFile = overrideFile || recordedFileOverride
+    const fileToSend = targetFile || (recordedBlob ? new File([recordedBlob], `classroom_evidence_${Date.now()}.webm`, { type: recordedBlob.type || 'video/webm' }) : null)
     if (!fileToSend) return
+
+    submittingRef.current = true
     setUploading(true)
+    setUploadPct(0)
     setErr('')
     setMsg('')
     try {
@@ -194,23 +256,25 @@ export default function MobileStaffPortal({
       fd.append('duration_sec', String(elapsedSec || 15))
       fd.append('captured_client_at', new Date().toISOString())
 
-      const r = await apiFetch<{ ok: boolean; verification: StaffVerificationItem }>(
-        '/staff/verifications/upload',
-        token,
-        { method: 'POST', body: fd }
-      )
+      const r = await uploadFormWithProgress(fd)
       setUploadResult(r.verification)
-      setMsg('Evidence submitted securely with server-side timestamp & SHA-256 verification.')
+      setMsg('Evidence uploaded with server-side timestamp & SHA-256 verification.')
+      setRecordedBlob(null)
+      setRecordedFileOverride(null)
       stopCameraStream()
       await loadData()
     } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Upload failed; clip retained locally so you can safely retry.')
+      if (overrideFile) setRecordedFileOverride(overrideFile)
+      setErr(e instanceof Error ? e.message : 'Upload interrupted; tap Retry Submit below.')
     } finally {
       setUploading(false)
+      submittingRef.current = false
     }
   }
 
   const activeSession = sessions.find((s) => s.status === 'active') || sessions[0] || null
+  const pendingVerifications = verifications.filter((v) => !v.review_decision)
+  const recordState = uploading ? 'UPLOADING' : recording ? 'RECORDING' : recordedPreviewUrl ? 'PREVIEW READY' : cameraReady ? 'CAMERA READY' : 'STANDBY'
 
   return (
     <div className="mobile-shell">
@@ -218,7 +282,7 @@ export default function MobileStaffPortal({
         <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
           <div className="brand-mark" style={{ width: 26, height: 26, fontSize: 12 }}>CV</div>
           <div>
-            <div style={{ fontWeight: 700, fontSize: 13 }}>CampusVision Staff Portal</div>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>CampusVision Staff</div>
             <div style={{ fontSize: 10, color: 'var(--muted)' }}>{user.name} • {user.role.toUpperCase()}</div>
           </div>
         </div>
@@ -228,15 +292,15 @@ export default function MobileStaffPortal({
               <Monitor size={12} /> Desktop
             </button>
           )}
-          <button className="btn btn-sm" onClick={() => setTab('profile')}>
+          <button className="btn btn-sm" onClick={() => setTab('profile')} aria-label="Profile">
             <UserCheck size={12} />
           </button>
         </div>
       </header>
 
       <main className="mobile-body">
-        {err && <div className="card" style={{ borderColor: 'rgba(239,68,68,0.45)', background: 'var(--rose-bg)', marginBottom: 12, color: '#fca5a5' }}>{err}</div>}
-        {msg && <div className="card" style={{ borderColor: 'rgba(16,185,129,0.45)', background: 'var(--emerald-bg)', marginBottom: 12, color: '#6ee7b7' }}>{msg}</div>}
+        {err && <AlertBanner tone="err">{err}</AlertBanner>}
+        {msg && <AlertBanner tone="ok">{msg}</AlertBanner>}
 
         {tab === 'home' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -247,10 +311,8 @@ export default function MobileStaffPortal({
 
             <div className="card">
               <div className="card-header">
-                <h3 className="card-title">Active Class Session</h3>
-                <span className={`badge ${activeSession?.status === 'active' ? 'badge-ok' : 'badge-neutral'}`}>
-                  {activeSession?.status || 'idle'}
-                </span>
+                <h3 className="card-title">Current Class Session</h3>
+                <StatusBadge label={activeSession?.status || 'idle'} tone={activeSession?.status === 'active' ? 'ok' : 'neutral'} />
               </div>
               {activeSession ? (
                 <div>
@@ -266,25 +328,25 @@ export default function MobileStaffPortal({
 
             <div className="grid-2" style={{ gridTemplateColumns: '1fr 1fr', gap: 10 }}>
               <div className="kpi-card">
-                <div className="kpi-label">Scheduled Classes</div>
+                <div className="kpi-label">Today&apos;s Classes</div>
                 <div className="kpi-value">{schedules.length}</div>
               </div>
-              <div className="kpi-card" style={{ borderLeftColor: 'var(--emerald)' }}>
-                <div className="kpi-label">Submissions Logged</div>
-                <div className="kpi-value">{verifications.length}</div>
+              <div className="kpi-card" style={{ borderLeftColor: pendingVerifications.length > 0 ? 'var(--amber)' : 'var(--emerald)' }}>
+                <div className="kpi-label">Pending Reviews</div>
+                <div className="kpi-value">{pendingVerifications.length}</div>
               </div>
             </div>
 
             <div className="card">
               <div className="card-header">
-                <h3 className="card-title">Recent Evidence Submissions</h3>
-                <button className="btn btn-sm" onClick={() => setTab('history')}>View All</button>
+                <h3 className="card-title">Recent Verification Status</h3>
+                <button className="btn btn-sm" onClick={() => setTab('history')}>History</button>
               </div>
               {verifications.slice(0, 3).map((v) => (
                 <div key={v.id} className="stat-tile" style={{ marginBottom: 8 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
                     <strong>{v.classroom_label}</strong>
-                    <span className="badge badge-info">{v.outcome}</span>
+                    <StatusBadge label={v.outcome} tone={v.review_decision ? 'ok' : 'accent'} />
                   </div>
                   <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 3 }}>
                     {v.candidate_matches.length} candidate(s) • {v.duration_sec}s • {formatCampusDateTime(v.submitted_at, timezone)}
@@ -292,7 +354,7 @@ export default function MobileStaffPortal({
                 </div>
               ))}
               {verifications.length === 0 && (
-                <div style={{ color: 'var(--dim)', fontSize: 12 }}>No submissions yet today.</div>
+                <div style={{ color: 'var(--dim)', fontSize: 12 }}>No classroom evidence submitted today.</div>
               )}
             </div>
           </div>
@@ -305,21 +367,21 @@ export default function MobileStaffPortal({
               <div key={sc.id} className="card">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <strong>{sc.subject_name || 'Assigned Course'}</strong>
-                  <span className="badge badge-info">Period {sc.period}</span>
+                  <StatusBadge label={`Period ${sc.period}`} tone="accent" />
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
                   {sc.class_name} • {sc.room_name || 'Classroom'} • {sc.start_time} – {sc.end_time}
                 </div>
                 <button
                   className="btn btn-primary btn-sm"
-                  style={{ marginTop: 10, width: '100%' }}
+                  style={{ marginTop: 10, width: '100%', padding: '9px 12px' }}
                   onClick={() => {
                     setSelectedSubjectId(String(sc.subject_id))
                     if (sc.room_name) setClassroomLabel(sc.room_name)
                     setTab('record')
                   }}
                 >
-                  <Video size={13} /> Verify This Class
+                  <Video size={13} /> Record Evidence for Class
                 </button>
               </div>
             ))}
@@ -329,12 +391,15 @@ export default function MobileStaffPortal({
         {tab === 'record' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div className="card">
-              <h3 style={{ margin: '0 0 8px', fontSize: 15 }}>Record Classroom Corroboration Sample</h3>
+              <div className="card-header">
+                <h3 className="card-title">Classroom Corroboration Capture</h3>
+                <StatusBadge label={recordState} tone={recording ? 'err' : uploading ? 'warn' : cameraReady ? 'ok' : 'neutral'} />
+              </div>
               <p style={{ margin: '0 0 10px', fontSize: 11, color: 'var(--muted)' }}>
-                Max 30 seconds • Video only (no background recording, audio disabled). Uploads explicitly when submitted.
+                15–30s sample • Rear camera default • Audio OFF • Uploads only on explicit Submit.
               </p>
 
-              <label className="field-label">Target Attendance Session</label>
+              <label className="field-label">Selected Class &amp; Session</label>
               <select value={selectedSessionId} onChange={(e) => setSelectedSessionId(e.target.value)}>
                 <option value="">General / Unlinked Classroom Sample</option>
                 {sessions.map((s) => (
@@ -342,7 +407,7 @@ export default function MobileStaffPortal({
                 ))}
               </select>
 
-              <label className="field-label">Classroom / Room Verification</label>
+              <label className="field-label">Classroom / Zone</label>
               <input value={classroomLabel} onChange={(e) => setClassroomLabel(e.target.value)} />
 
               <div className="video-stage" style={{ marginTop: 12 }}>
@@ -354,7 +419,7 @@ export default function MobileStaffPortal({
                 {!cameraReady && !recordedPreviewUrl && (
                   <div style={{ textAlign: 'center', padding: 16 }}>
                     <Video size={28} color="#475569" />
-                    <div style={{ marginTop: 8, fontSize: 12 }}>Tap Open Phone Camera below to capture classroom scan</div>
+                    <div style={{ marginTop: 8, fontSize: 12 }}>Tap Open Rear Camera below to preview</div>
                   </div>
                 )}
                 {recording && (
@@ -364,22 +429,35 @@ export default function MobileStaffPortal({
                 )}
               </div>
 
+              {uploading && (
+                <div style={{ marginTop: 10 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 4 }}>
+                    <span>Uploading &amp; running SHA-256 / AI inspection…</span>
+                    <span className="mono">{uploadPct}%</span>
+                  </div>
+                  <div style={{ height: 6, background: 'var(--bg)', borderRadius: 4, overflow: 'hidden' }}>
+                    <div style={{ width: `${uploadPct}%`, height: '100%', background: 'var(--accent-bright)', transition: 'width 0.15s' }} />
+                  </div>
+                </div>
+              )}
+
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
                 {!cameraReady && !recordedPreviewUrl && (
-                  <button className="btn btn-primary" style={{ flex: 1, padding: '11px 14px' }} onClick={() => void initCamera()}>
-                    <Video size={15} /> Open Camera
+                  <button className="btn btn-primary" style={{ flex: 1, padding: '12px 14px' }} onClick={() => void initCamera()}>
+                    <Video size={16} /> Open Camera
                   </button>
                 )}
                 {cameraReady && !recording && (
                   <>
-                    <button className="btn btn-danger" style={{ flex: 1, padding: '11px 14px' }} onClick={startRecording}>
-                      Start 15-30s Recording
+                    <button className="btn btn-danger" style={{ flex: 1, padding: '12px 14px' }} onClick={startRecording}>
+                      Start Recording
                     </button>
                     <button
                       className="btn"
                       onClick={() => {
-                        setFacingMode((m) => (m === 'environment' ? 'user' : 'environment'))
-                        void initCamera()
+                        const next = facingMode === 'environment' ? 'user' : 'environment'
+                        setFacingMode(next)
+                        void initCamera(next)
                       }}
                     >
                       <RefreshCw size={14} /> Flip
@@ -387,25 +465,30 @@ export default function MobileStaffPortal({
                   </>
                 )}
                 {recording && (
-                  <button className="btn btn-danger" style={{ flex: 1, padding: '11px 14px' }} onClick={stopRecording}>
-                    <Square size={14} /> Stop Recording ({elapsedSec}s)
+                  <button className="btn btn-danger" style={{ flex: 1, padding: '12px 14px' }} onClick={stopRecording}>
+                    <Square size={15} /> Stop ({elapsedSec}s)
                   </button>
                 )}
-                {recordedBlob && !recording && (
+                {(recordedBlob || recordedFileOverride) && !recording && (
                   <>
                     <button
                       className="btn btn-emerald"
-                      style={{ flex: 1, padding: '11px 14px' }}
+                      style={{ flex: 1, padding: '12px 14px' }}
                       disabled={uploading}
                       onClick={() => void submitRecordedEvidence()}
                     >
-                      <Upload size={15} /> {uploading ? 'Analyzing & Uploading…' : 'Submit Verification Clip'}
+                      {err ? <RotateCcw size={15} /> : <Upload size={15} />}
+                      {uploading ? `Uploading ${uploadPct}%…` : err ? 'Retry Submit' : 'Submit Evidence'}
                     </button>
                     <button
                       className="btn"
+                      disabled={uploading}
                       onClick={() => {
+                        if (recordedPreviewUrl) URL.revokeObjectURL(recordedPreviewUrl)
                         setRecordedBlob(null)
+                        setRecordedFileOverride(null)
                         setRecordedPreviewUrl('')
+                        setErr('')
                         void initCamera()
                       }}
                     >
@@ -416,7 +499,7 @@ export default function MobileStaffPortal({
               </div>
 
               <div style={{ borderTop: '1px solid var(--border)', marginTop: 14, paddingTop: 10 }}>
-                <label className="field-label">Or Select Pre-Recorded Mobile Video File</label>
+                <label className="field-label">Or Select Pre-Recorded Mobile Clip (iOS / Android Fallback)</label>
                 <input
                   type="file"
                   accept="video/*"
@@ -433,14 +516,14 @@ export default function MobileStaffPortal({
                 <div className="stat-tile" style={{ marginTop: 12, borderColor: 'rgba(16,185,129,0.45)' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
                     <span>AI Corroboration Summary</span>
-                    <span className="badge badge-ok">{uploadResult.ai_quality_status}</span>
+                    <StatusBadge label={uploadResult.ai_quality_status} tone="ok" />
                   </div>
                   <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>
                     Faces Detected: {uploadResult.detected_faces_count} • Matched Candidates: {uploadResult.candidate_matches.length}
                   </div>
                   <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 6 }}>
                     {uploadResult.candidate_matches.map((m) => (
-                      <span key={m.roll} className="badge badge-info">{m.name} ({Math.round(m.best_confidence)}%)</span>
+                      <StatusBadge key={m.roll} label={`${m.name} (${Math.round(m.best_confidence)}%)`} tone="accent" />
                     ))}
                   </div>
                 </div>
@@ -452,18 +535,18 @@ export default function MobileStaffPortal({
         {(tab === 'review' || tab === 'history') && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <h3 style={{ margin: 0, fontSize: 16 }}>
-              {tab === 'review' ? 'Pending Attendance Evidence Reviews' : 'Submission History'}
+              {tab === 'review' ? `Pending Verification Reviews (${pendingVerifications.length})` : `Submission History (${verifications.length})`}
             </h3>
-            {verifications.length === 0 ? (
+            {(tab === 'review' ? pendingVerifications : verifications).length === 0 ? (
               <div className="card" style={{ textAlign: 'center', padding: 28, color: 'var(--dim)' }}>
-                No submitted verification clips yet.
+                {tab === 'review' ? 'All your submitted clips have been reviewed.' : 'No submitted verification clips yet.'}
               </div>
             ) : (
-              verifications.map((v) => (
+              (tab === 'review' ? pendingVerifications : verifications).map((v) => (
                 <div key={v.id} className="card">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <strong>{v.classroom_label}</strong>
-                    <span className="badge badge-info">{v.outcome}</span>
+                    <StatusBadge label={v.outcome} tone={v.review_decision ? 'ok' : 'accent'} />
                   </div>
                   <div className="mono" style={{ fontSize: 10, color: 'var(--dim)', marginTop: 2 }}>
                     {v.submission_uid} • {formatCampusDateTime(v.submitted_at, timezone)}
@@ -478,7 +561,7 @@ export default function MobileStaffPortal({
                   )}
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
                     {v.candidate_matches.map((c) => (
-                      <span key={c.roll} className="badge badge-ok">{c.name} ({Math.round(c.best_confidence)}%)</span>
+                      <StatusBadge key={c.roll} label={`${c.name} (${Math.round(c.best_confidence)}%)`} tone="ok" />
                     ))}
                   </div>
                 </div>
@@ -496,7 +579,7 @@ export default function MobileStaffPortal({
               <div><strong>Department:</strong> {user.department || 'CSE'}</div>
             </div>
             <p style={{ fontSize: 11, color: 'var(--muted)' }}>
-              Privacy Policy: Classroom video samples are retained per campus policy for attendance verification only and never used for external model training.
+              Privacy Policy: Classroom video samples are retained per campus policy for attendance corroboration only and never used for external model training.
             </p>
             <button className="btn btn-danger" style={{ width: '100%' }} onClick={onLogout}>
               <LogOut size={14} /> Sign Out
@@ -506,23 +589,23 @@ export default function MobileStaffPortal({
       </main>
 
       <nav className="mobile-bottom-nav">
-        <button className={`mobile-nav-btn ${tab === 'home' ? 'active' : ''}`} onClick={() => setTab('home')}>
+        <button className={`mobile-nav-btn ${tab === 'home' ? 'active' : ''}`} onClick={() => switchTab('home')}>
           <Home size={18} />
           Home
         </button>
-        <button className={`mobile-nav-btn ${tab === 'timetable' ? 'active' : ''}`} onClick={() => setTab('timetable')}>
+        <button className={`mobile-nav-btn ${tab === 'timetable' ? 'active' : ''}`} onClick={() => switchTab('timetable')}>
           <Calendar size={18} />
-          Classes
+          Timetable
         </button>
-        <button className={`mobile-nav-btn ${tab === 'record' ? 'active' : ''}`} onClick={() => setTab('record')}>
+        <button className={`mobile-nav-btn ${tab === 'record' ? 'active' : ''}`} onClick={() => switchTab('record')}>
           <Video size={18} />
           Record
         </button>
-        <button className={`mobile-nav-btn ${tab === 'review' ? 'active' : ''}`} onClick={() => setTab('review')}>
+        <button className={`mobile-nav-btn ${tab === 'review' ? 'active' : ''}`} onClick={() => switchTab('review')}>
           <ClipboardList size={18} />
-          Review
+          Reviews
         </button>
-        <button className={`mobile-nav-btn ${tab === 'history' ? 'active' : ''}`} onClick={() => setTab('history')}>
+        <button className={`mobile-nav-btn ${tab === 'history' ? 'active' : ''}`} onClick={() => switchTab('history')}>
           <History size={18} />
           History
         </button>

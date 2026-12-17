@@ -27,10 +27,18 @@ async function aiFetch(endpoint, options = {}) {
     }
     return { ok: resp.ok, status: resp.status, data }
   } catch (err) {
+    const rawMsg = err?.cause?.code || err?.message || 'AI server unreachable'
+    const base = AI_BASE_URL()
+    const friendly =
+      rawMsg === 'fetch failed' || rawMsg === 'ECONNREFUSED' || String(rawMsg).includes('ECONNREFUSED')
+        ? `AI Engine unreachable at ${base} (connection refused). Ensure the Python AI server is running or set AI_SERVER_URL to your reachable campus AI URL.`
+        : err?.name === 'AbortError'
+          ? `AI Engine request timed out (${timeoutMs}ms) at ${base}.`
+          : maskSecretsInText(err.message || 'AI server unreachable')
     return {
       ok: false,
       status: 503,
-      data: { ok: false, error: maskSecretsInText(err.message || 'AI server unreachable') },
+      data: { ok: false, error: friendly },
     }
   } finally {
     clearTimeout(timer)
@@ -181,6 +189,7 @@ function buildAiCamPayload(camRow) {
     codec_preference: camRow.codec_preference || 'auto',
     connect_timeout_ms: Number(camRow.connect_timeout_ms || 8000),
     read_timeout_ms: Number(camRow.read_timeout_ms || 5000),
+    connection_profile: camRow.connection_profile || '',
   }
 }
 

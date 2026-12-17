@@ -398,6 +398,98 @@ class TestAIPipeline(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_rtsp_setup_503_and_461_diagnostics(self):
+        # 503 ServerUnavailable during SETUP/PLAY should be detected explicitly
+        def handle_503(conn):
+            data = conn.recv(4096).decode('utf-8', errors='ignore')
+            if data.startswith('DESCRIBE'):
+                sdp = 'v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\na=control:trackID=0\r\n'
+                resp = f'RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: {len(sdp)}\r\n\r\n{sdp}'
+                conn.sendall(resp.encode('utf-8'))
+                data2 = conn.recv(4096).decode('utf-8', errors='ignore')
+                if data2.startswith('SETUP'):
+                    conn.sendall(b'RTSP/1.0 503 ServerUnavailable\r\nCSeq: 3\r\n\r\n')
+
+        port_503, stop_503, srv_503 = _start_mock_rtsp_server(handle_503)
+        try:
+            r503 = probe_rtsp_handshake('127.0.0.1', port_503, '/stream1', '', '', timeout_s=2.0, probe_setup_play=True, transport='tcp')
+            self.assertTrue(r503['tcp_ok'])
+            self.assertFalse(r503['rtsp_ok'])
+            self.assertEqual(r503['status_code'], 'server_busy')
+            self.assertIn('503', r503['setup_status'])
+        finally:
+            stop_503.set()
+            srv_503.close()
+
+        # 461 Unsupported Transport during SETUP
+        def handle_461(conn):
+            data = conn.recv(4096).decode('utf-8', errors='ignore')
+            if data.startswith('DESCRIBE'):
+                sdp = 'v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:trackID=0\r\n'
+                resp = f'RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: {len(sdp)}\r\n\r\n{sdp}'
+                conn.sendall(resp.encode('utf-8'))
+                data2 = conn.recv(4096).decode('utf-8', errors='ignore')
+                if data2.startswith('SETUP'):
+                    conn.sendall(b'RTSP/1.0 461 Unsupported Transport\r\nCSeq: 3\r\n\r\n')
+
+        port_461, stop_461, srv_461 = _start_mock_rtsp_server(handle_461)
+        try:
+            r461 = probe_rtsp_handshake('127.0.0.1', port_461, '/stream1', '', '', timeout_s=2.0, probe_setup_play=True, transport='udp')
+            self.assertFalse(r461['rtsp_ok'])
+            self.assertEqual(r461['status_code'], 'rtsp_transport_error')
+            self.assertIn('461', r461['setup_status'])
+        finally:
+            stop_461.set()
+            srv_461.close()
+
+    def test_shared_preview_cache_consumer_tracking_and_profiles(self):
+        disp = EventDispatcher()
+        w = CameraWorker(
+            role='entry',
+            cfg={
+                'camera_uid': 'entry-cache-test',
+                'role': 'entry',
+                'ip_address': '172.33.15.101',
+                'rtsp_url': 'rtsp://127.0.0.1:554/stream1',
+                'connection_profile': 'low_latency',
+            },
+            engine=self.engine,
+            settings_getter=lambda: self.settings,
+            dispatcher=disp,
+            camera_uid='entry-cache-test',
+        )
+        w.start(source_mode='synthetic')
+        frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+        w.inject_synthetic_frame(frame)
+
+        encode_calls = {'count': 0}
+        orig_encode = w._encode_preview_from_frame
+
+        def counting_encode(*args, **kwargs):
+            encode_calls['count'] += 1
+            return orig_encode(*args, **kwargs)
+
+        w._encode_preview_from_frame = counting_encode
+        j1 = w.get_annotated_jpeg(max_width=720)
+        j2 = w.get_annotated_jpeg(max_width=720)
+        self.assertIsNotNone(j1)
+        self.assertEqual(j1, j2)
+        self.assertEqual(encode_calls['count'], 1)
+
+        # Registering and dropping viewers preserves worker execution & tracks consumer count
+        self.assertEqual(w.register_consumer(), 1)
+        self.assertEqual(w.register_consumer(), 2)
+        self.assertEqual(w.status_dict()['active_consumers'], 2)
+        self.assertEqual(w.unregister_consumer(), 1)
+        self.assertEqual(w.unregister_consumer(), 0)
+        self.assertTrue(w.running)
+
+        w.configure(connection_profile='resource_saving')
+        self.assertEqual(w.status_dict()['connection_profile'], 'resource_saving')
+
+        w.stop()
+        disp.stop_event.set()
+
 
 if __name__ == '__main__':
     unittest.main()

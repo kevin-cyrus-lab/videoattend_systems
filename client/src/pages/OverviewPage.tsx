@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -5,90 +6,161 @@ import {
   ArrowUpRight,
   Camera,
   ClipboardCheck,
-  Cpu,
+  RotateCcw,
+  ShieldCheck,
   Video,
 } from 'lucide-react'
-import { formatCampusTime, mediaStreamUrl } from '../api'
+import { apiFetch, formatCampusDateTime, formatCampusTime, mediaStreamUrl } from '../api'
+import ResetOperationalModal from '../components/ResetOperationalModal'
 import { TimelineChart } from '../components/SvgCharts'
-import type { OverviewResponse } from '../types'
+import { AlertBanner, EmptyState, PageHeader, StatCard, StatusBadge } from '../components/ui'
+import type { OverviewResponse, ReviewCaseItem, StaffVerificationItem } from '../types'
 
 type Props = {
+  token: string
+  isAdmin: boolean
   overview: OverviewResponse | null
   ticket: string
   timezone: string
   onNavigate: (page: string) => void
+  onRefresh: () => void
 }
 
-export default function OverviewPage({ overview, ticket, timezone, onNavigate }: Props) {
+export default function OverviewPage({ token, isAdmin, overview, ticket, timezone, onNavigate, onRefresh }: Props) {
+  const [buildingFilter, setBuildingFilter] = useState<string>('all')
+  const [deptFilter, setDeptFilter] = useState<string>('all')
+  const [openReviews, setOpenReviews] = useState<ReviewCaseItem[]>([])
+  const [staffClips, setStaffClips] = useState<StaffVerificationItem[]>([])
+  const [showResetModal, setShowResetModal] = useState(false)
+  const [resetMsg, setResetMsg] = useState('')
+
+  const loadAuxSections = useCallback(async () => {
+    try {
+      const [revRes, svRes] = await Promise.all([
+        apiFetch<{ cases: ReviewCaseItem[] }>('/review-cases?status=open', token),
+        apiFetch<{ verifications: StaffVerificationItem[] }>('/staff/verifications', token),
+      ])
+      setOpenReviews((revRes.cases || []).slice(0, 6))
+      setStaffClips((svRes.verifications || []).slice(0, 5))
+    } catch {
+      // Non-fatal for overview
+    }
+  }, [token])
+
+  useEffect(() => {
+    const t = setTimeout(() => { void loadAuxSections() }, 0)
+    return () => clearTimeout(t)
+  }, [loadAuxSections, overview?.serverTimeUtc])
+
+  const buildings = useMemo(() => {
+    const set = new Set<string>()
+    for (const c of overview?.cameras || []) {
+      if (c.building_name) set.add(c.building_name)
+    }
+    return Array.from(set)
+  }, [overview?.cameras])
+
+  const filteredCameras = useMemo(() => {
+    return (overview?.cameras || []).filter((c) => {
+      if (buildingFilter !== 'all' && c.building_name !== buildingFilter) return false
+      return true
+    })
+  }, [overview?.cameras, buildingFilter])
+
+  const filteredEvents = useMemo(() => {
+    return (overview?.recentEvents || []).filter((ev) => {
+      if (deptFilter !== 'all' && ev.reg_no && !ev.reg_no.includes(deptFilter)) return false
+      return true
+    })
+  }, [overview?.recentEvents, deptFilter])
+
   if (!overview) {
-    return <div className="panel">Loading operations telemetry…</div>
+    return <div className="card">Loading operations telemetry…</div>
   }
 
-  const { activeSession, displaySession, summary, recentEvents, timeline, cameras, campusStats, ai } = overview
+  const { activeSession, displaySession, summary, timeline, campusStats, ai } = overview
   const shownSession = activeSession || displaySession
-  const matrixCameras = (cameras || []).slice(0, 4)
+  const matrixCameras = filteredCameras.slice(0, 4)
 
   return (
     <div>
+      <PageHeader
+        breadcrumb="Operations"
+        title="Campus Operations Overview"
+        subtitle={shownSession ? `Active / Latest Session: ${shownSession.subject || shownSession.session_name} (Period ${shownSession.period} · ${shownSession.status})` : 'Monitor live cameras, doorway detections, verification evidence, and attendance trends.'}
+        actions={
+          <>
+            <select value={buildingFilter} onChange={(e) => setBuildingFilter(e.target.value)} style={{ width: 170 }}>
+              <option value="all">All Buildings</option>
+              {buildings.map((b) => <option key={b} value={b}>{b}</option>)}
+            </select>
+            <select value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)} style={{ width: 140 }}>
+              <option value="all">All Departments</option>
+              <option value="CSE">CSE</option>
+            </select>
+            {isAdmin && (
+              <button className="btn btn-sm btn-danger" onClick={() => setShowResetModal(true)}>
+                <RotateCcw size={12} /> Reset Attendance Data
+              </button>
+            )}
+          </>
+        }
+      />
+
+      {resetMsg && <AlertBanner tone="ok">{resetMsg}</AlertBanner>}
+
       {!activeSession && (
-        <div className="panel" style={{ borderColor: 'rgba(245,158,11,0.42)', background: 'var(--amber-bg)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-            <div>
-              <strong style={{ color: '#fbbf24' }}>No Active Attendance Session</strong>
-              <div style={{ color: '#cbd5e1', fontSize: 12 }}>
-                Camera detections remain paused from recording attendance until an authorized operator starts a session.
-              </div>
-            </div>
-            <button className="btn btn-primary btn-sm" onClick={() => onNavigate('Sessions')}>
-              Manage Sessions
-            </button>
-          </div>
-        </div>
+        <AlertBanner
+          tone="warn"
+          title="No Active Attendance Session"
+          action={<button className="btn btn-primary btn-sm" onClick={() => onNavigate('Sessions')}>Manage Sessions</button>}
+        >
+          Camera feeds can stream preview video, but detections are paused from recording attendance until an authorized operator starts a session.
+        </AlertBanner>
       )}
 
-      {/* Operations KPI Strip */}
+      {/* Top-Level Operational KPI Strip */}
       <div className="kpi-grid">
-        <div className="kpi-card" style={{ borderLeftColor: 'var(--accent-bright)' }}>
-          <div className="kpi-label">Registered Cameras</div>
-          <div className="kpi-value">{campusStats?.onlineCameras ?? 0} / {campusStats?.totalCameras ?? cameras.length}</div>
-          <div className="kpi-sub">Online across {campusStats?.buildingsCount ?? 2} building(s)</div>
-        </div>
-        <div className="kpi-card" style={{ borderLeftColor: 'var(--emerald)' }}>
-          <div className="kpi-label">Currently Inside</div>
-          <div className="kpi-value" style={{ color: '#34d399' }}>{summary.registeredInside}</div>
-          <div className="kpi-sub">
-            {summary.totalRegistered} registered · Est. total w/ unknown: {summary.currentlyInsideTotalEstimate}
-          </div>
-        </div>
-        <div className="kpi-card" style={{ borderLeftColor: '#38bdf8' }}>
-          <div className="kpi-label">Entries / Exits</div>
-          <div className="kpi-value">{summary.totalEntries} <span style={{ fontSize: 15, color: 'var(--muted)' }}>/ {summary.totalExits}</span></div>
-          <div className="kpi-sub">{summary.attendedStudents} unique attendees ({summary.attendancePct}%)</div>
-        </div>
-        <div className="kpi-card" style={{ borderLeftColor: 'var(--amber)' }}>
-          <div className="kpi-label">Pending Review Cases</div>
-          <div className="kpi-value" style={{ color: (campusStats?.openReviewCases || 0) > 0 ? '#fbbf24' : 'var(--text)' }}>
-            {campusStats?.openReviewCases ?? 0}
-          </div>
-          <div className="kpi-sub">{campusStats?.staffSubmissionsToday ?? 0} staff verification clip(s) today</div>
-        </div>
-        <div className="kpi-card" style={{ borderLeftColor: 'var(--rose)' }}>
-          <div className="kpi-label">Unregistered Tracks</div>
-          <div className="kpi-value" style={{ color: summary.unknownUniqueTracks > 0 ? '#f87171' : 'var(--text)' }}>
-            {summary.unknownUniqueTracks}
-          </div>
-          <div className="kpi-sub">{summary.unreviewedUnknowns} unreviewed · {campusStats?.activeRecordings ?? 0} saved clips</div>
-        </div>
+        <StatCard
+          label="Total / Online Cameras"
+          value={`${campusStats?.onlineCameras ?? 0} / ${campusStats?.totalCameras ?? overview.cameras.length}`}
+          sub={`${campusStats?.offlineCameras ?? 0} offline · ${campusStats?.errorCameras ?? 0} faulted`}
+          tone={(campusStats?.onlineCameras ?? 0) > 0 ? 'ok' : 'accent'}
+        />
+        <StatCard
+          label="Active Sessions"
+          value={campusStats?.activeSessionsCount ?? (activeSession ? 1 : 0)}
+          sub={activeSession ? `${activeSession.class} · P${activeSession.period}` : 'Idle'}
+          tone={activeSession ? 'ok' : 'neutral'}
+        />
+        <StatCard
+          label="Students Marked Present"
+          value={summary.attendedStudents}
+          sub={`${summary.registeredInside} currently inside · ${summary.attendancePct}% of ${summary.totalRegistered}`}
+          tone="ok"
+        />
+        <StatCard
+          label="Pending Reviews"
+          value={campusStats?.openReviewCases ?? openReviews.length}
+          sub={`${summary.unknownUniqueTracks} unknown track(s) (${summary.unreviewedUnknowns} unreviewed)`}
+          tone={(campusStats?.openReviewCases ?? openReviews.length) > 0 ? 'warn' : 'neutral'}
+        />
+        <StatCard
+          label="Staff Verifications"
+          value={campusStats?.staffSubmissionsToday ?? staffClips.length}
+          sub={`${campusStats?.activeRecordings ?? 0} CCTV clip(s) archived`}
+          tone="accent"
+        />
       </div>
 
-      {/* Main Split: 2x2 Camera Wall + Chronological Timeline Feed */}
-      <div className="grid-2" style={{ gridTemplateColumns: 'minmax(0, 1.35fr) minmax(0, 1fr)', alignItems: 'start', marginBottom: 14 }}>
+      {/* SECTION A (Live Camera Previews) & SECTION B (Recent AI Detection Events) */}
+      <div className="grid-2" style={{ gridTemplateColumns: 'minmax(0, 1.3fr) minmax(0, 1fr)', alignItems: 'start', marginBottom: 14 }}>
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title"><Camera size={15} color="#3b82f6" /> Live Campus Camera Matrix</h3>
+            <h3 className="card-title"><Camera size={15} color="#3b82f6" /> Live Camera Preview</h3>
             <div style={{ display: 'flex', gap: 6 }}>
-              <button className="btn btn-sm" onClick={() => onNavigate('Live Cameras')}>Open VMS Wall</button>
-              <button className="btn btn-sm" onClick={() => onNavigate('Camera Management')}>Configure</button>
+              <button className="btn btn-sm" onClick={() => onNavigate('Live Cameras')}>Expand Matrix</button>
+              <button className="btn btn-sm" onClick={() => onNavigate('Camera Management')}>Diagnostics</button>
             </div>
           </div>
 
@@ -97,29 +169,29 @@ export default function OverviewPage({ overview, ticket, timezone, onNavigate }:
               const uid = cam.camera_uid || cam.role
               const live = cam.live
               const isStreaming = live?.status === 'connected' || live?.status === 'test_mode'
-              const isEntry = cam.role === 'entry'
               return (
                 <div key={uid} className={`vms-tile ${isStreaming ? 'status-connected' : live?.status === 'reconnecting' ? 'status-reconnecting' : 'status-error'}`}>
                   <div className="vms-tile-bar">
                     <span style={{ fontWeight: 600 }}>{cam.name}</span>
-                    <span className={`badge ${isEntry ? 'badge-ok' : cam.role === 'exit' ? 'badge-warn' : 'badge-info'}`}>
-                      {cam.role.toUpperCase()}
-                    </span>
+                    <StatusBadge
+                      label={cam.role.toUpperCase()}
+                      tone={cam.role === 'entry' ? 'ok' : cam.role === 'exit' ? 'warn' : 'accent'}
+                    />
                   </div>
                   <div className="video-stage" style={{ border: 'none', borderRadius: 0 }}>
                     {isStreaming && ticket ? (
                       <img src={mediaStreamUrl(uid, ticket, 540)} alt={`${cam.name} preview`} />
                     ) : (
                       <div style={{ textAlign: 'center', padding: 12 }}>
-                        <Camera size={22} color="#475569" />
-                        <div style={{ fontSize: 11, fontWeight: 600, marginTop: 4 }}>{live?.status || 'offline'}</div>
+                        <Camera size={20} color="#475569" />
+                        <div style={{ fontSize: 11, fontWeight: 600, marginTop: 4 }}>{live?.status || 'disconnected'}</div>
                         <div className="mono" style={{ fontSize: 10, color: 'var(--dim)' }}>{cam.ip_address}:{cam.port}</div>
                       </div>
                     )}
                   </div>
                   <div style={{ padding: '5px 8px', background: 'var(--surface)', display: 'flex', justifyContent: 'space-between', fontSize: 10, color: 'var(--muted)' }}>
                     <span className="mono">{live?.fps || 0} FPS • {live?.resolution || '—'}</span>
-                    <span className="mono">{live?.faces_detected || 0} faces</span>
+                    <span className="mono">{live?.faces_detected || 0} face(s)</span>
                   </div>
                 </div>
               )
@@ -129,21 +201,14 @@ export default function OverviewPage({ overview, ticket, timezone, onNavigate }:
 
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title"><Activity size={15} color="#10b981" /> Real-Time Detection Timeline</h3>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button className="btn btn-sm" onClick={() => onNavigate('Events')}>All Events</button>
-              <button className="btn btn-sm" onClick={() => onNavigate('Review Queue')}>Investigate</button>
-            </div>
+            <h3 className="card-title"><Activity size={15} color="#10b981" /> Recent AI Detection Events</h3>
+            <button className="btn btn-sm" onClick={() => onNavigate('Events')}>Full Feed</button>
           </div>
-          {recentEvents.length === 0 ? (
-            <div style={{ padding: 34, textAlign: 'center', color: 'var(--dim)', fontSize: 12 }}>
-              {shownSession
-                ? `No detections logged yet for session #${shownSession.id}.`
-                : 'No session data available yet.'}
-            </div>
+          {filteredEvents.length === 0 ? (
+            <EmptyState title="No detection events recorded yet" description="Confirmed doorway entries, exits, and unknown tracks appear here automatically during active sessions." />
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 7, maxHeight: 370, overflowY: 'auto' }}>
-              {recentEvents.slice(0, 14).map((ev, idx) => {
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 375, overflowY: 'auto' }}>
+              {filteredEvents.slice(0, 12).map((ev, idx) => {
                 const isExit = ev.camera_role === 'exit'
                 const isUnknown = Boolean(ev.is_unknown)
                 return (
@@ -168,14 +233,15 @@ export default function OverviewPage({ overview, ticket, timezone, onNavigate }:
                           {isUnknown ? 'Unregistered Person Detected' : ev.name}
                         </div>
                         <div className="mono" style={{ fontSize: 10, color: 'var(--dim)' }}>
-                          {ev.camera_role.toUpperCase()} • Track {ev.track_id || '—'} • {Math.round(ev.confidence || 0)}%
+                          {ev.camera_role.toUpperCase()} • {ev.track_id || '—'} • {Math.round(ev.confidence || 0)}%
                         </div>
                       </div>
                     </div>
                     <div style={{ textAlign: 'right' }}>
-                      <span className={`badge ${ev.event_status === 'needs_review' ? 'badge-warn' : isUnknown ? 'badge-err' : 'badge-ok'}`}>
-                        {ev.event_status}
-                      </span>
+                      <StatusBadge
+                        label={ev.event_status}
+                        tone={ev.event_status === 'needs_review' ? 'warn' : isUnknown ? 'err' : 'ok'}
+                      />
                       <div className="mono" style={{ fontSize: 10, color: 'var(--dim)', marginTop: 2 }}>
                         {formatCampusTime(ev.occurred_at, timezone)}
                       </div>
@@ -188,47 +254,109 @@ export default function OverviewPage({ overview, ticket, timezone, onNavigate }:
         </div>
       </div>
 
-      {/* Bottom Operations Row: Activity Timeline + Quick Workspace Links + AI Status */}
-      <div className="grid-2" style={{ alignItems: 'start' }}>
+      {/* SECTION C (Pending Attendance Reviews), SECTION D (Camera Health), SECTION E (Staff Verifications) */}
+      <div className="grid-3" style={{ marginBottom: 14, alignItems: 'start' }}>
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">Session Entry / Exit Activity</h3>
-            <span className="badge badge-neutral">Timezone: {timezone}</span>
+            <h3 className="card-title"><ClipboardCheck size={14} color="#f59e0b" /> Pending Attendance Reviews</h3>
+            <button className="btn btn-sm" onClick={() => onNavigate('Review Queue')}>Investigate</button>
           </div>
-          <TimelineChart data={timeline} height={195} />
+          {openReviews.length === 0 ? (
+            <EmptyState title="Review queue clear" description="Uncertain detections, doorway mismatches, and staff corroborations appear here for review." />
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {openReviews.map((rc) => (
+                <div key={rc.id} className="stat-tile" style={{ cursor: 'pointer' }} onClick={() => onNavigate('Review Queue')}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong style={{ fontSize: 12 }}>{rc.student_name || rc.staff_name || 'Unidentified Observation'}</strong>
+                    <StatusBadge label={rc.case_type.replace(/_/g, ' ')} tone={rc.severity === 'high' ? 'err' : 'warn'} />
+                  </div>
+                  <div className="mono" style={{ fontSize: 10, color: 'var(--dim)', marginTop: 3 }}>
+                    #{rc.id} • {rc.camera_name || 'Mobile Clip'} • {formatCampusTime(rc.created_at, timezone)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title"><Cpu size={14} color="#3b82f6" /> Infrastructure &amp; Verification Quick Actions</h3>
+            <h3 className="card-title"><ShieldCheck size={14} color="#10b981" /> Camera &amp; AI Health</h3>
+            <button className="btn btn-sm" onClick={() => onNavigate('System Health')}>System Health</button>
           </div>
-          <div className="grid-2" style={{ gap: 10 }}>
-            <div className="stat-tile">
-              <div style={{ fontSize: 11, color: 'var(--muted)' }}>Python AI Service</div>
-              <strong style={{ color: ai?.online ? '#34d399' : '#f87171' }}>{ai?.online ? 'Connected' : 'Offline'}</strong>
-              <div className="mono" style={{ fontSize: 10, color: 'var(--dim)', marginTop: 3 }}>
-                OpenCV {ai?.process?.opencv_version || '—'} · RSS {ai?.process?.rss_mb ?? '—'} MB
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div className="stat-tile" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div>
+                <div style={{ fontSize: 11, fontWeight: 600 }}>Python AI Engine (YuNet + SFace)</div>
+                <div className="mono" style={{ fontSize: 10, color: 'var(--dim)' }}>
+                  {ai?.online ? `OpenCV ${ai.process?.opencv_version || '—'} · RSS ${ai.process?.rss_mb ?? '—'} MB` : 'Service offline'}
+                </div>
               </div>
+              <StatusBadge label={ai?.online ? 'Online' : 'Offline'} tone={ai?.online ? 'ok' : 'err'} />
             </div>
-            <div className="stat-tile">
-              <div style={{ fontSize: 11, color: 'var(--muted)' }}>Face Templates Active</div>
-              <strong className="mono">{ai?.loaded_templates ?? 0} embeddings ({ai?.loaded_students ?? 0} students)</strong>
-              <div className="mono" style={{ fontSize: 10, color: 'var(--dim)', marginTop: 3 }}>YuNet + SFace + 2-Stage Track</div>
-            </div>
-          </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
-            <button className="btn btn-sm btn-primary" onClick={() => onNavigate('Review Queue')}>
-              <ClipboardCheck size={12} /> Open Investigation Workspace
-            </button>
-            <button className="btn btn-sm" onClick={() => onNavigate('Staff Verification')}>
-              <Video size={12} /> Staff Video Verifications
-            </button>
-            <button className="btn btn-sm" onClick={() => onNavigate('Campus Map')}>
-              Campus Topology Map
-            </button>
+            {filteredCameras.map((cam) => {
+              const st = cam.live?.status || 'disconnected'
+              return (
+                <div key={cam.camera_uid || cam.role} className="stat-tile" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 11.5, fontWeight: 600 }}>{cam.name}</div>
+                    <div className="mono" style={{ fontSize: 10, color: 'var(--dim)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 210 }}>
+                      {cam.ip_address} • {cam.live?.latency_ms ?? 0}ms {cam.live?.last_error ? `• ${cam.live.last_error}` : ''}
+                    </div>
+                  </div>
+                  <StatusBadge label={st} tone={st === 'connected' ? 'ok' : st === 'reconnecting' ? 'warn' : st === 'disconnected' ? 'neutral' : 'err'} />
+                </div>
+              )
+            })}
           </div>
         </div>
+
+        <div className="card">
+          <div className="card-header">
+            <h3 className="card-title"><Video size={14} color="#3b82f6" /> Recent Staff Verifications</h3>
+            <button className="btn btn-sm" onClick={() => onNavigate('Staff Verification')}>Open Portal</button>
+          </div>
+          {staffClips.length === 0 ? (
+            <EmptyState title="No staff video submissions" description="Faculty mobile classroom corroboration clips appear here with AI match candidates." />
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {staffClips.map((sv) => (
+                <div key={sv.id} className="stat-tile">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong style={{ fontSize: 12 }}>{sv.staff_name}</strong>
+                    <StatusBadge label={sv.outcome} tone="accent" />
+                  </div>
+                  <div className="mono" style={{ fontSize: 10, color: 'var(--dim)', marginTop: 3 }}>
+                    {sv.classroom_label} • {sv.candidate_matches.length} match(es) • {formatCampusDateTime(sv.submitted_at, timezone)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
+
+      {/* SECTION F: Attendance & Occupancy Trends */}
+      <div className="card">
+        <div className="card-header">
+          <h3 className="card-title">Attendance &amp; Occupancy Trends</h3>
+          <span className="badge badge-neutral">Timezone: {timezone}</span>
+        </div>
+        <TimelineChart data={timeline} height={195} />
+      </div>
+
+      {showResetModal && (
+        <ResetOperationalModal
+          token={token}
+          onClose={() => setShowResetModal(false)}
+          onResetComplete={(summaryText) => {
+            setResetMsg(summaryText)
+            onRefresh()
+            void loadAuxSections()
+          }}
+        />
+      )}
     </div>
   )
 }

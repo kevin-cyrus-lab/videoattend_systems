@@ -20,7 +20,9 @@ from media_adapter import analyze_staff_video_file, evaluate_video_infrastructur
 from vision import FaceEngine
 
 app = Flask(__name__)
-CORS(app, resources={r'/*': {'origins': '*'}})
+_raw_origins = os.getenv('AI_CORS_ORIGINS', 'http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173')
+_allowed_origins = [o.strip() for o in _raw_origins.split(',') if o.strip()]
+CORS(app, resources={r'/*': {'origins': _allowed_origins}})
 
 engine = FaceEngine()
 settings_lock = threading.RLock()
@@ -83,6 +85,7 @@ def get_or_create_worker(cam_id: str, cfg: dict = None):
                 codec_preference=cfg.get('codec_preference'),
                 connect_timeout_ms=cfg.get('connect_timeout_ms'),
                 read_timeout_ms=cfg.get('read_timeout_ms'),
+                connection_profile=cfg.get('connection_profile'),
             )
         return workers[cam_id]
 
@@ -137,6 +140,19 @@ def status():
         'process': get_process_metrics(),
         'settings': get_settings(),
     })
+
+
+@app.route('/internal/reset-trackers', methods=['POST', 'OPTIONS'])
+def reset_trackers_route():
+    if request.method == 'OPTIONS':
+        return jsonify({'ok': True})
+    with workers_lock:
+        cam_items = list(workers.items())
+    for _, w in cam_items:
+        w.tracker.reset()
+        with w.frame_lock:
+            w.latest_detections = []
+    return jsonify({'ok': True, 'reset_workers': len(cam_items)})
 
 
 @app.route('/internal/settings', methods=['POST', 'OPTIONS'])
@@ -293,15 +309,28 @@ def camera_stream_route(role):
     if not worker:
         return jsonify({'ok': False, 'error': 'Camera worker not found'}), 404
     max_width = int(request.args.get('width', 720))
+    clamped_width = max(240, min(max_width, 1280))
 
     def generate():
-        while worker.running:
-            jpg = worker.get_annotated_jpeg(max_width=max(240, min(max_width, 1280)))
-            if jpg is None:
-                time.sleep(0.15)
-                continue
-            yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + jpg + b'\r\n'
-            time.sleep(0.08)
+        worker.register_consumer()
+        last_seq = 0
+        last_emit_ts = 0.0
+        try:
+            while worker.running:
+                _, prof = worker._resolve_profile()
+                min_interval = 1.0 / max(2.0, float(prof.get('preview_idle_fps', 12.0)))
+                seq, jpg = worker.wait_for_jpeg(last_seq=last_seq, max_width=clamped_width, timeout=0.45)
+                if jpg is None or seq == last_seq:
+                    continue
+                last_seq = seq
+                now = time.time()
+                wait_rem = min_interval - (now - last_emit_ts)
+                if wait_rem > 0.005:
+                    time.sleep(wait_rem)
+                last_emit_ts = time.time()
+                yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + jpg + b'\r\n'
+        finally:
+            worker.unregister_consumer()
 
     return Response(generate(), mimetype='multipart/x-mixed-replace; boundary=frame')
 

@@ -1,0 +1,77 @@
+{
+  "evaluated_at": "2026-12-17T08:14:54Z",
+  "production_models": {
+    "detector": "face_detection_yunet_2023mar.onnx",
+    "recognizer": "face_recognition_sface_2021dec.onnx",
+    "embedding_dim": 128,
+    "tracker": "Custom Two-Stage ByteTrack-Inspired Associator"
+  },
+  "gallery_count": 10,
+  "impostor_count": 2,
+  "max_rss_mb": 326.4,
+  "scenarios": {
+    "baseline_clear": {
+      "detection_recall_pct": 100.0,
+      "recognition_recall_pct": 100.0,
+      "false_rejection_rate_pct": 0.0,
+      "impostor_false_accepts": 1,
+      "impostor_far_pct": 50.0,
+      "avg_latency_ms": 14.0,
+      "estimated_max_fps": 71.4,
+      "cpu_time_ms": 992.3
+    },
+    "low_light_enhanced": {
+      "detection_recall_pct": 100.0,
+      "recognition_recall_pct": 100.0,
+      "false_rejection_rate_pct": 0.0,
+      "impostor_false_accepts": 1,
+      "impostor_far_pct": 50.0,
+      "avg_latency_ms": 16.94,
+      "estimated_max_fps": 59.0,
+      "cpu_time_ms": 1130.8
+    },
+    "gaussian_blur": {
+      "detection_recall_pct": 100.0,
+      "recognition_recall_pct": 100.0,
+      "false_rejection_rate_pct": 0.0,
+      "impostor_false_accepts": 1,
+      "impostor_far_pct": 50.0,
+      "avg_latency_ms": 13.22,
+      "estimated_max_fps": 75.6,
+      "cpu_time_ms": 985.3
+    },
+    "lower_face_occlusion": {
+      "detection_recall_pct": 100.0,
+      "recognition_recall_pct": 100.0,
+      "false_rejection_rate_pct": 0.0,
+      "impostor_false_accepts": 0,
+      "impostor_far_pct": 0.0,
+      "avg_latency_ms": 13.41,
+      "estimated_max_fps": 74.6,
+      "cpu_time_ms": 939.8
+    },
+    "small_face_scale": {
+      "detection_recall_pct": 100.0,
+      "recognition_recall_pct": 100.0,
+      "false_rejection_rate_pct": 0.0,
+      "impostor_false_accepts": 1,
+      "impostor_far_pct": 50.0,
+      "avg_latency_ms": 13.07,
+      "estimated_max_fps": 76.5,
+      "cpu_time_ms": 954.8
+    }
+  },
+  "candidates_evaluated": [
+    {
+      "name": "YuNet 2023 + SFace 2021 (Production Baseline)",
+      "license": "MIT / Apache-2.0",
+      "status": "RETAINED AS PRODUCTION BASELINE"
+    },
+    {
+      "name": "InsightFace Buffalo_L / ArcFace",
+      "license": "Non-commercial research weights only",
+      "status": "EXCLUDED BY LICENSE POLICY (not deployed in institutional production without commercial license)"
+    }
+  ],
+  "blank_noise_false_detections_5_frames": 0
+}

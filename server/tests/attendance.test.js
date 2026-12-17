@@ -14,7 +14,13 @@ const { maskRtspUrl, encryptJson, decryptJson } = require('../crypto')
 function makeTempDb(copyFromReal = false) {
   const tmpPath = path.join(os.tmpdir(), `va-test-${Date.now()}-${Math.random().toString(16).slice(2)}.db`)
   if (copyFromReal) {
-    fs.copyFileSync(path.join(__dirname, '..', 'videoattend.db'), tmpPath)
+    const srcBase = path.join(__dirname, '..', 'videoattend.db')
+    fs.copyFileSync(srcBase, tmpPath)
+    for (const suffix of ['-wal', '-shm']) {
+      if (fs.existsSync(srcBase + suffix)) {
+        fs.copyFileSync(srcBase + suffix, tmpPath + suffix)
+      }
+    }
   }
   const db = createDatabase(tmpPath)
   return {
@@ -411,6 +417,48 @@ test('CampusVision VMS: multi-camera CRUD, groups, staff verification upload + S
     })
     assert.equal(snapRes.status, 200)
     assert.equal(snapRes.headers.get('content-type'), 'image/jpeg')
+
+    // Operational Data Reset: blocked for faculty (403), succeeds for admin & preserves student dataset
+    const resetForbidden = await fetch(`${srv.baseUrl}/api/system/reset-operational-data`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${faculty.token}` },
+    })
+    assert.equal(resetForbidden.status, 403)
+
+    db.prepare("INSERT OR IGNORE INTO students(roll,student_id,reg_no,name,class,dept,year,active) VALUES(1,'SRM-001','9111001','Kept Student','CSE-A','CSE','Second Year',1)").run()
+    db.prepare("INSERT INTO biometric_templates(student_roll,sample_label,embedding_enc,quality_score,created_at) VALUES(1,'primary',?,90,?)")
+      .run(encryptJson([0.2, 0.3]), new Date().toISOString())
+
+    const resetOk = await fetch(`${srv.baseUrl}/api/system/reset-operational-data`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    })
+    assert.equal(resetOk.status, 200)
+    const resetData = await resetOk.json()
+    assert.equal(resetData.ok, true)
+    assert.equal(resetData.preserved.students, 1)
+    assert.equal(resetData.preserved.biometric_templates, 1)
+    assert.equal(db.prepare('SELECT COUNT(*) c FROM sessions').get().c, 0)
+    assert.equal(db.prepare('SELECT COUNT(*) c FROM review_cases').get().c, 0)
+    assert.equal(db.prepare('SELECT COUNT(*) c FROM staff_verifications').get().c, 0)
+
+    // Camera health history, bulk action & deduplicated notifications
+    const hh = await fetch(`${srv.baseUrl}/api/cameras/entry/health-history`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    }).then((r) => r.json())
+    assert.equal(hh.camera_uid, 'entry')
+
+    const bulk = await fetch(`${srv.baseUrl}/api/cameras/bulk-action`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'disable', camera_uids: ['exit'] }),
+    })
+    assert.equal(bulk.status, 200)
+
+    const notifs = await fetch(`${srv.baseUrl}/api/notifications`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    }).then((r) => r.json())
+    assert.ok(Array.isArray(notifs.notifications))
 
     // Clean up temporary uploaded test clips created during this test
     const svDir = path.join(__dirname, '..', 'uploads', 'staff_videos')

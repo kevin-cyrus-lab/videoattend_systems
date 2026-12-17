@@ -974,6 +974,7 @@ function seedDefaults(db) {
     test_mode_enabled: process.env.TEST_MODE_ENABLED || 'false',
     camera_subnet_cidr: process.env.CAMERA_SUBNET_CIDR || '172.33.15.0/24',
     camera_gateway: process.env.CAMERA_GATEWAY || '172.33.13.1',
+    connection_profile: process.env.CONNECTION_PROFILE || 'low_latency',
   }
 
   const insSetting = db.prepare(`

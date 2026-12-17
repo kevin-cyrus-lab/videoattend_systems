@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
-import { FlaskConical, Lock, Save, Sliders } from 'lucide-react'
+import { FlaskConical, Lock, RotateCcw, Save, Sliders } from 'lucide-react'
 import { apiFetch } from '../api'
+import ResetOperationalModal from '../components/ResetOperationalModal'
 import type { CameraConfigItem, TestScenarioResponse } from '../types'
 
 type Props = {
@@ -58,6 +59,7 @@ export default function SettingsPage({ token, isAdmin, cameras, onUpdated }: Pro
   const [syncedCamKeys, setSyncedCamKeys] = useState('')
   const [testResult, setTestResult] = useState<TestScenarioResponse | null>(null)
   const [msg, setMsg] = useState('')
+  const [showResetModal, setShowResetModal] = useState(false)
 
   useEffect(() => {
     void apiFetch<{ settings: Record<string, string> }>('/settings', token)
@@ -237,12 +239,12 @@ export default function SettingsPage({ token, isAdmin, cameras, onUpdated }: Pro
   return (
     <div>
       {!isAdmin && (
-        <div className="panel" style={{ borderColor: '#fcd34d', background: '#fffbeb', color: '#78350f' }}>
+        <div className="panel" style={{ borderColor: 'rgba(245,158,11,0.42)', background: 'var(--amber-bg)', color: '#fde68a' }}>
           <Lock size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
           Read-only view. Only <strong>Administrator</strong> accounts can modify camera RTSP credentials, thresholds, or test mode.
         </div>
       )}
-      {msg && <div className="panel" style={{ padding: '10px 14px', borderColor: '#818cf8', background: '#eef2ff' }}>{msg}</div>}
+      {msg && <div className="panel" style={{ padding: '10px 14px', borderColor: 'rgba(59,130,246,0.45)', background: 'var(--accent-bg)', color: '#bfdbfe' }}>{msg}</div>}
 
       <div className="grid-2">
         {renderCameraCard('entry', entryCam, entryForm, setEntryForm)}
@@ -293,6 +295,15 @@ export default function SettingsPage({ token, isAdmin, cameras, onUpdated }: Pro
             </select>
           </div>
           <div>
+            <label className="field-label">Streaming Connection Profile</label>
+            <select disabled={!isAdmin} value={settings.connection_profile || 'low_latency'} onChange={(e) => setSettings({ ...settings, connection_profile: e.target.value })}>
+              <option value="low_latency">Low Latency (nobuffer, 1-frame buffer, 15 FPS relay)</option>
+              <option value="normal">Normal Balanced (2-frame buffer, 12 FPS relay)</option>
+              <option value="high_stability">High Stability (3-frame buffer, tolerant jitter)</option>
+              <option value="resource_saving">Resource Saving (480px preview, reduced AI rate)</option>
+            </select>
+          </div>
+          <div>
             <label className="field-label">Safe Test Mode</label>
             <select disabled={!isAdmin} value={settings.test_mode_enabled || 'false'} onChange={(e) => setSettings({ ...settings, test_mode_enabled: e.target.value })}>
               <option value="false">Disabled (Production Only)</option>
@@ -326,6 +337,31 @@ export default function SettingsPage({ token, isAdmin, cameras, onUpdated }: Pro
             </pre>
           )}
         </div>
+      )}
+
+      {isAdmin && (
+        <div className="panel" style={{ borderColor: 'rgba(239,68,68,0.35)' }}>
+          <div className="panel-header">
+            <h3 className="panel-title"><RotateCcw size={15} color="#f87171" /> Reset Operational Attendance &amp; Session Data</h3>
+            <button className="btn btn-danger btn-sm" onClick={() => setShowResetModal(true)}>
+              <RotateCcw size={13} /> Reset Attendance Data
+            </button>
+          </div>
+          <p style={{ fontSize: 12, color: 'var(--muted)', margin: 0 }}>
+            Clears attendance logs, active/past sessions, unknown detections, review cases, staff verification clips, and saved recordings for a fresh demo or day — while preserving your entire registered student dataset, photos, and face embeddings.
+          </p>
+        </div>
+      )}
+
+      {showResetModal && (
+        <ResetOperationalModal
+          token={token}
+          onClose={() => setShowResetModal(false)}
+          onResetComplete={(summaryText) => {
+            setMsg(summaryText)
+            onUpdated()
+          }}
+        />
       )}
     </div>
   )

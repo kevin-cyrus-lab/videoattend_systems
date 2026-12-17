@@ -30,6 +30,7 @@ const {
   UNKNOWNS_DIR,
   addSystemLog,
   purgeExpiredUnknowns,
+  resetOperationalData,
 } = require('./attendanceService')
 
 const VALID_ROLES = [
@@ -1103,10 +1104,188 @@ function registerVmsRoutes(app, deps) {
     })
   })
 
-  app.get('/api/notifications', auth, (req, res) => {
-    const rows = db.prepare('SELECT * FROM notifications ORDER BY id DESC LIMIT 40').all()
-    const openReviews = db.prepare("SELECT COUNT(*) c FROM review_cases WHERE status='open'").get().c
-    res.json({ notifications: rows, openReviewCount: openReviews })
+  app.get('/api/cameras/:camUid/health-history', auth, requirePerm('cameras:view'), (req, res) => {
+    const { camUid } = req.params
+    const logs = db.prepare(`
+      SELECT id, camera_role, status, fps, latency_ms, error_message, recorded_at
+      FROM camera_health_logs
+      WHERE camera_role = ?
+      ORDER BY recorded_at DESC
+      LIMIT 60
+    `).all(camUid)
+    const checks = logs.length
+    const healthyChecks = logs.filter((l) => l.status === 'healthy' || l.status === 'connected').length
+    const avgLatencyMs = checks > 0
+      ? Number((logs.reduce((s, l) => s + Number(l.latency_ms || 0), 0) / checks).toFixed(1))
+      : 0
+    const uptimePct = checks > 0 ? Math.round((healthyChecks / checks) * 100) : null
+    const lastHealthy = logs.find((l) => l.status === 'healthy' || l.status === 'connected') || null
+    res.json({
+      camera_uid: camUid,
+      checks,
+      healthyChecks,
+      uptimePct,
+      avgLatencyMs,
+      lastHealthyAt: lastHealthy?.recorded_at || null,
+      logs,
+    })
+  })
+
+  app.post('/api/cameras/bulk-action', auth, async (req, res) => {
+    const { action, camera_uids: camUids, group_id: groupId } = req.body || {}
+    if (!Array.isArray(camUids) || camUids.length === 0) {
+      return res.status(400).json({ error: 'Select at least one camera' })
+    }
+    const cleanUids = [...new Set(camUids.map((u) => String(u).trim()).filter(Boolean))]
+    const me = userName(req.user.id)
+
+    if (['enable', 'disable'].includes(action)) {
+      if (!hasPermission(req.user.role, 'cameras:manage')) {
+        return res.status(403).json({ error: 'Permission denied (cameras:manage required)' })
+      }
+      const nextEnabled = action === 'enable' ? 1 : 0
+      const now = new Date().toISOString()
+      db.transaction(() => {
+        const updCam = db.prepare('UPDATE cameras SET enabled=?, updated_at=?, updated_by=? WHERE camera_uid=?')
+        const updCfg = db.prepare('UPDATE camera_configs SET enabled=?, updated_at=?, updated_by=? WHERE role=?')
+        for (const uid of cleanUids) {
+          updCam.run(nextEnabled, now, me, uid)
+          if (['entry', 'exit'].includes(uid)) updCfg.run(nextEnabled, now, me, uid)
+        }
+      })()
+      await pushAllCamerasToAi(db)
+      addAudit(me, `Bulk ${action}d ${cleanUids.length} camera(s): ${cleanUids.join(', ')}`)
+      broadcast('camera_update', { bulk: action, cameraUids: cleanUids })
+      return res.json({ ok: true, count: cleanUids.length })
+    }
+
+    if (action === 'add_to_group') {
+      if (!hasPermission(req.user.role, 'cameras:manage')) {
+        return res.status(403).json({ error: 'Permission denied (cameras:manage required)' })
+      }
+      if (!groupId) return res.status(400).json({ error: 'Target group_id is required' })
+      const grp = db.prepare('SELECT id, name FROM camera_groups WHERE id=?').get(Number(groupId))
+      if (!grp) return res.status(404).json({ error: 'Camera group not found' })
+      db.transaction(() => {
+        const ins = db.prepare('INSERT OR IGNORE INTO camera_group_members(group_id, camera_uid, sort_order) VALUES(?,?,99)')
+        for (const uid of cleanUids) ins.run(grp.id, uid)
+      })()
+      addAudit(me, `Added ${cleanUids.length} camera(s) to group "${grp.name}"`)
+      return res.json({ ok: true, count: cleanUids.length, groupName: grp.name })
+    }
+
+    if (action === 'test_connection') {
+      if (!hasPermission(req.user.role, 'cameras:operate') && !hasPermission(req.user.role, 'cameras:view')) {
+        return res.status(403).json({ error: 'Permission denied' })
+      }
+      const results = []
+      for (const uid of cleanUids.slice(0, 10)) {
+        const r = await aiFetch(`/camera/${encodeURIComponent(uid)}/diagnostics`, {
+          method: 'POST',
+          body: JSON.stringify({ scope: 'network' }),
+          timeoutMs: 8000,
+        })
+        results.push({
+          camera_uid: uid,
+          ok: Boolean(r.ok && r.data?.overall_status === 'healthy'),
+          state: r.data?.overall_state || (r.ok ? 'checked' : 'ai_offline'),
+        })
+      }
+      return res.json({ ok: true, results })
+    }
+
+    return res.status(400).json({ error: 'Unsupported bulk action' })
+  })
+
+  app.get('/api/notifications', auth, async (req, res) => {
+    const dbRows = db.prepare('SELECT * FROM notifications WHERE read_flag=0 ORDER BY id DESC LIMIT 20').all()
+    const alerts = []
+    const now = new Date().toISOString()
+
+    // Deduplicated live operational alerts from real backend/database state
+    const aiRes = await aiFetch('/status', { method: 'GET', timeoutMs: 1800 })
+    const edgeFresh = Date.now() - (app.locals.edgeState?.updatedAt || 0) < 15000 && app.locals.edgeState?.aiData
+    const effectiveAi = aiRes.ok ? aiRes.data : (edgeFresh ? app.locals.edgeState.aiData : null)
+    if (!effectiveAi) {
+      alerts.push({
+        id: -100,
+        entity_uid: 'ai-offline',
+        severity: 'error',
+        title: 'AI Service Unavailable',
+        message: 'Python AI recognition engine (port 5050) is not responding.',
+        link_page: 'System Health',
+        created_at: now,
+      })
+    } else {
+      const cams = db.prepare('SELECT camera_uid, name, role, enabled FROM cameras WHERE enabled=1').all()
+      const liveCams = effectiveAi.cameras || {}
+      for (const c of cams) {
+        const st = liveCams[c.camera_uid]?.status || 'disconnected'
+        if (['error', 'stream_unstable', 'network_unreachable', 'authentication_failed', 'decoder_unavailable'].includes(st)) {
+          alerts.push({
+            id: -200 - c.camera_uid.length,
+            entity_uid: `cam-err-${c.camera_uid}`,
+            severity: 'error',
+            title: `Camera Issue: ${c.name}`,
+            message: `${c.name} (${c.role.toUpperCase()}) reported state "${st.replaceAll('_', ' ')}".`,
+            link_page: 'Camera Management',
+            created_at: now,
+          })
+        }
+      }
+    }
+
+    const openReviews = db.prepare("SELECT COUNT(*) c FROM review_cases WHERE status IN ('open','in_review','escalated')").get().c
+    if (openReviews > 0) {
+      alerts.push({
+        id: -300,
+        entity_uid: 'pending-reviews',
+        severity: 'warn',
+        title: `${openReviews} Attendance Review(s) Pending`,
+        message: 'Open review cases require human verification in the Investigation Workspace.',
+        link_page: 'Review Queue',
+        created_at: now,
+      })
+    }
+
+    const recentStaff = db.prepare("SELECT COUNT(*) c FROM staff_verifications WHERE processing_status='analyzed' AND review_decision IS NULL").get().c
+    if (recentStaff > 0) {
+      alerts.push({
+        id: -400,
+        entity_uid: 'pending-staff-verify',
+        severity: 'info',
+        title: `${recentStaff} Staff Video Submission(s) Awaiting Review`,
+        message: 'Mobile faculty classroom evidence is ready for verification.',
+        link_page: 'Staff Verification',
+        created_at: now,
+      })
+    }
+
+    const seen = new Set(alerts.map((a) => a.entity_uid))
+    const merged = [...alerts]
+    for (const r of dbRows) {
+      if (!r.entity_uid || !seen.has(r.entity_uid)) {
+        merged.push(r)
+        if (r.entity_uid) seen.add(r.entity_uid)
+      }
+    }
+
+    res.json({ notifications: merged, openReviewCount: openReviews, unreadCount: merged.length })
+  })
+
+  app.post('/api/notifications/read-all', auth, (req, res) => {
+    db.prepare('UPDATE notifications SET read_flag=1 WHERE read_flag=0').run()
+    res.json({ ok: true })
+  })
+
+  app.post('/api/system/reset-operational-data', auth, requirePerm('settings:manage'), async (req, res) => {
+    const me = userName(req.user.id)
+    const summary = resetOperationalData(db, me)
+    await aiFetch('/internal/reset-trackers', { method: 'POST', timeoutMs: 2500 })
+    broadcast('attendance_update', { kind: 'operational_reset', by: me })
+    broadcast('session_update', { status: 'reset' })
+    broadcast('review_case_update', { status: 'reset' })
+    res.json(summary)
   })
 }
 

@@ -1871,6 +1871,9 @@ function createApp(db, options = {}) {
 
   app.put('/api/settings', auth, adminOnly, async (req, res) => {
     const updates = req.body || {}
+    if (updates.connection_profile !== undefined && !['normal', 'low_latency', 'high_stability', 'resource_saving'].includes(String(updates.connection_profile))) {
+      return res.status(400).json({ error: 'Invalid connection_profile. Must be normal, low_latency, high_stability, or resource_saving.' })
+    }
     const now = new Date().toISOString()
     const me = userName(req.user.id)
     const stmt = db.prepare('INSERT OR REPLACE INTO system_settings(key, value, updated_at, updated_by) VALUES(?,?,?,?)')

@@ -16,3 +16,7 @@ server/uploads
 listforvidseo
 logs
 .DS_Store
+ai/tests
+ai/benchmark_*.py
+ai/benchmark_report.json
+ai/students_cache.json

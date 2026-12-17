@@ -56,14 +56,20 @@ server.listen(PORT, () => {
   console.log(`VideoAttend Backend running on http://localhost:${PORT}`)
   addSystemLog(db, 'info', 'backend', `Backend started on port ${PORT}`)
 
-  // Initial sync with AI server (non-fatal if AI starts a few seconds later)
-  syncAllToAi(db, INTERNAL_SECRET).then((r) => {
-    if (r.ok) {
-      console.log(`AI sync complete: ${r.data?.loaded_students || 0} students, ${r.data?.loaded_templates || 0} templates`)
-    } else {
-      console.log('AI server not ready at startup; will sync on camera/AI actions.')
-    }
-  })
+  // Initial sync with AI server (retry once after 4s if bundled AI is still booting in container)
+  const attemptInitialSync = (retry = true) => {
+    syncAllToAi(db, INTERNAL_SECRET).then((r) => {
+      if (r.ok) {
+        console.log(`AI sync complete: ${r.data?.loaded_students || 0} students, ${r.data?.loaded_templates || 0} templates`)
+      } else if (retry) {
+        console.log('AI server still booting; retrying sync in 4s...')
+        setTimeout(() => attemptInitialSync(false), 4000)
+      } else {
+        console.log('AI server not ready at startup; will sync on camera/AI actions.')
+      }
+    })
+  }
+  attemptInitialSync(true)
 })
 
 // Periodic retention cleanup (every 15 minutes)

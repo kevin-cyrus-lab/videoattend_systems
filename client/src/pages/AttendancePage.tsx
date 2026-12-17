@@ -114,7 +114,7 @@ export default function AttendancePage({ token, timezone, canReview, refreshTick
 
   return (
     <div>
-      {msg && <div className="panel" style={{ padding: '10px 14px', borderColor: '#818cf8', background: '#eef2ff' }}>{msg}</div>}
+      {msg && <div className="panel" style={{ padding: '10px 14px', borderColor: 'rgba(59,130,246,0.45)', background: 'var(--accent-bg)', color: '#bfdbfe' }}>{msg}</div>}
 
       <div className="panel">
         <div className="panel-header">

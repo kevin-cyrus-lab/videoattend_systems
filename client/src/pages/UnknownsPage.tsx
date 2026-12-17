@@ -67,12 +67,12 @@ export default function UnknownsPage({ token, ticket, timezone, canReview, refre
 
   return (
     <div>
-      {msg && <div className="panel" style={{ padding: '10px 14px', borderColor: '#818cf8', background: '#eef2ff' }}>{msg}</div>}
+      {msg && <div className="panel" style={{ padding: '10px 14px', borderColor: 'rgba(59,130,246,0.45)', background: 'var(--accent-bg)', color: '#bfdbfe' }}>{msg}</div>}
 
-      <div className="panel" style={{ borderColor: stats.uniqueTracks > 0 ? '#fda4af' : undefined, background: stats.uniqueTracks > 0 ? '#fff1f2' : undefined }}>
+      <div className="panel" style={{ borderColor: stats.uniqueTracks > 0 ? 'rgba(239,68,68,0.45)' : undefined, background: stats.uniqueTracks > 0 ? 'var(--rose-bg)' : undefined }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
           <div>
-            <div style={{ fontSize: 18, fontWeight: 700, color: stats.uniqueTracks > 0 ? '#be123c' : 'var(--text)' }}>
+            <div style={{ fontSize: 18, fontWeight: 700, color: stats.uniqueTracks > 0 ? '#f87171' : 'var(--text)' }}>
               <AlertTriangle size={18} style={{ verticalAlign: 'middle', marginRight: 6 }} />
               {stats.uniqueTracks} Unregistered {stats.uniqueTracks === 1 ? 'Person' : 'People'} Detected
             </div>

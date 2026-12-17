@@ -449,6 +449,68 @@ function purgeExpiredUnknowns(db) {
   return res.changes || 0
 }
 
+function resetOperationalData(db, actorName = 'Administrator') {
+  const transientTables = [
+    'attendance_events',
+    'occupancy_state',
+    'unknown_detections',
+    'live_events',
+    'candidates',
+    'decisions',
+    'records',
+    'evidence',
+    'review_case_history',
+    'review_cases',
+    'staff_verifications',
+    'recordings',
+    'sessions',
+    'camera_health_logs',
+    'system_logs',
+    'notifications',
+  ]
+
+  const cleared = {}
+  db.transaction(() => {
+    for (const tbl of transientTables) {
+      try {
+        const res = db.prepare(`DELETE FROM ${tbl}`).run()
+        cleared[tbl] = res.changes || 0
+      } catch {
+        // Ignore if table doesn't exist in older test DBs
+      }
+    }
+    try {
+      db.prepare('INSERT INTO audit(at,who,action) VALUES(?,?,?)').run(
+        new Date().toISOString(),
+        actorName,
+        'Reset operational attendance, session, unknown, review & recording data (preserved student registry & biometrics)'
+      )
+    } catch {}
+  })()
+
+  // Remove transient media files (never touches PHOTOS_DIR containing student profile photos!)
+  let filesRemoved = 0
+  for (const dir of [UNKNOWNS_DIR, STAFF_VIDEOS_DIR, RECORDINGS_DIR, TEST_VIDEOS_DIR]) {
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        try {
+          fs.unlinkSync(path.join(dir, f))
+          filesRemoved++
+        } catch {}
+      }
+    } catch {}
+  }
+
+  const preserved = {
+    students: db.prepare('SELECT COUNT(*) c FROM students').get().c,
+    biometric_templates: db.prepare('SELECT COUNT(*) c FROM biometric_templates').get().c,
+    subjects: db.prepare('SELECT COUNT(*) c FROM subjects').get().c,
+    cameras: (() => { try { return db.prepare('SELECT COUNT(*) c FROM cameras').get().c } catch { return 2 } })(),
+  }
+
+  return { ok: true, cleared, filesRemoved, preserved }
+}
+
 module.exports = {
   UPLOADS_BASE,
   PHOTOS_DIR,
@@ -461,4 +523,5 @@ module.exports = {
   getSessionOccupancySummary,
   processIncomingEvent,
   purgeExpiredUnknowns,
+  resetOperationalData,
 }

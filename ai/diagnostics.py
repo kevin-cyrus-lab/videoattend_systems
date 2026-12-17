@@ -146,9 +146,11 @@ def check_ffmpeg_capabilities():
         except Exception:
             pass
 
+    hw_api_supported = hasattr(cv2, 'CAP_PROP_HW_ACCELERATION') and hasattr(cv2, 'VIDEO_ACCELERATION_ANY')
     return {
         'opencv_version': cv2.__version__,
         'opencv_ffmpeg_available': opencv_ffmpeg,
+        'hw_accel_api_present': hw_api_supported,
         'ffmpeg_cli_available': bool(ffmpeg_bin),
         'ffmpeg_cli_path': ffmpeg_bin,
         'ffmpeg_version': ffmpeg_version,
@@ -157,7 +159,7 @@ def check_ffmpeg_capabilities():
         'note': (
             'System ffmpeg CLI detected.'
             if ffmpeg_bin
-            else 'System ffmpeg CLI is not on PATH; decoding uses OpenCV bundled FFmpeg backend.'
+            else 'System ffmpeg CLI is not on PATH; decoding uses OpenCV bundled FFmpeg backend (software fallback).'
         ),
     }
 
@@ -236,8 +238,17 @@ def _recv_rtsp_response(sock: socket.socket) -> str:
     return resp.decode('utf-8', errors='replace')
 
 
-def probe_rtsp_handshake(host: str, port: int, path: str, username: str, password: str, timeout_s: float = 2.5):
-    """Send RTSP DESCRIBE over TCP, supporting unauthenticated, Basic, and Digest auth challenges."""
+def probe_rtsp_handshake(
+    host: str,
+    port: int,
+    path: str,
+    username: str,
+    password: str,
+    timeout_s: float = 2.5,
+    probe_setup_play: bool = False,
+    transport: str = 'tcp',
+):
+    """Send RTSP DESCRIBE (and optional non-intrusive SETUP/TEARDOWN) supporting Basic & Digest auth."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(timeout_s)
     t0 = time.time()
@@ -315,6 +326,65 @@ def probe_rtsp_handshake(host: str, port: int, path: str, username: str, passwor
                 sock.sendall(req2.encode('utf-8'))
                 text = _recv_rtsp_response(sock)
                 first_line = text.splitlines()[0] if text.splitlines() else ''
+        else:
+            digest_ch = None
+            basic_ch = None
+
+        def _method_auth(method_name: str, target_uri: str) -> str:
+            if not (username and password):
+                return ''
+            if digest_ch:
+                return _build_digest_header(username, password, method_name, target_uri, digest_ch)
+            if basic_ch:
+                token = base64.b64encode(f'{username}:{password}'.encode('utf-8')).decode('ascii')
+                return f'Authorization: Basic {token}\r\n'
+            return ''
+
+        setup_status = None
+        play_status = None
+        setup_detail = None
+
+        if '200' in first_line and probe_setup_play:
+            # Parse video control track from SDP & test SETUP + TEARDOWN cleanly so camera doesn't retain session
+            ctrl_matches = re.findall(r'm=video[\s\S]*?a=control:([^\r\n]+)', text)
+            ctrl = ctrl_matches[0].strip() if ctrl_matches else 'trackID=0'
+            setup_uri = ctrl if ctrl.startswith('rtsp://') else f'{uri.rstrip("/")}/{ctrl.lstrip("/")}'
+            tr_hdr = (
+                'RTP/AVP/TCP;unicast;interleaved=0-1'
+                if transport == 'tcp'
+                else 'RTP/AVP;unicast;client_port=50000-50001'
+            )
+            setup_req = (
+                f'SETUP {setup_uri} RTSP/1.0\r\n'
+                f'CSeq: 3\r\n'
+                f'Transport: {tr_hdr}\r\n'
+                f'User-Agent: VideoAttend-Diagnostics/2.0\r\n'
+                f'{_method_auth("SETUP", setup_uri)}\r\n'
+            )
+            try:
+                sock.sendall(setup_req.encode('utf-8'))
+                s_resp = _recv_rtsp_response(sock)
+                s_line = s_resp.splitlines()[0] if s_resp.splitlines() else ''
+                setup_status = s_line
+                sess_m = re.search(r'Session:\s*([^\s;\r\n]+)', s_resp, re.IGNORECASE)
+                if sess_m:
+                    sess_id = sess_m.group(1)
+                    if '200' in s_line:
+                        play_req = (
+                            f'PLAY {uri} RTSP/1.0\r\nCSeq: 4\r\nSession: {sess_id}\r\n'
+                            f'Range: npt=0.000-\r\n{_method_auth("PLAY", uri)}\r\n'
+                        )
+                        sock.sendall(play_req.encode('utf-8'))
+                        p_resp = _recv_rtsp_response(sock)
+                        play_status = p_resp.splitlines()[0] if p_resp.splitlines() else ''
+                    td_req = f'TEARDOWN {uri} RTSP/1.0\r\nCSeq: 5\r\nSession: {sess_id}\r\n{_method_auth("TEARDOWN", uri)}\r\n'
+                    sock.sendall(td_req.encode('utf-8'))
+                if '503' in s_line:
+                    setup_detail = 'RTSP SETUP rejected with 503 ServerUnavailable (camera concurrent connection limit reached).'
+                elif '461' in s_line:
+                    setup_detail = f'RTSP SETUP rejected with 461 Unsupported Transport for {transport.upper()}.'
+            except Exception as exc:
+                setup_detail = f'SETUP probe warning: {mask_secrets(str(exc))}'
 
         try:
             sock.close()
@@ -336,18 +406,28 @@ def probe_rtsp_handshake(host: str, port: int, path: str, username: str, passwor
                 'latency_ms': tcp_latency, 'rtsp_response': first_line, 'codecs': codecs,
                 'detail': f'RTSP stream path "{path}" not found (404). Verify stream1/stream2 path.',
             }
-        if '503' in first_line:
+        if '503' in first_line or (setup_status and '503' in setup_status):
             return {
                 'tcp_ok': True, 'rtsp_ok': False, 'status_code': 'server_busy',
                 'auth_scheme': auth_scheme, 'auth_ok': True,
-                'latency_ms': tcp_latency, 'rtsp_response': first_line, 'codecs': codecs,
-                'detail': 'Camera returned RTSP 503 ServerUnavailable (concurrent stream limit reached or camera busy).',
+                'latency_ms': tcp_latency, 'rtsp_response': setup_status or first_line, 'codecs': codecs,
+                'setup_status': setup_status, 'play_status': play_status,
+                'detail': setup_detail or 'Camera returned RTSP 503 ServerUnavailable (concurrent stream limit reached).',
+            }
+        if setup_status and '461' in setup_status:
+            return {
+                'tcp_ok': True, 'rtsp_ok': False, 'status_code': 'rtsp_transport_error',
+                'auth_scheme': auth_scheme, 'auth_ok': True,
+                'latency_ms': tcp_latency, 'rtsp_response': setup_status, 'codecs': codecs,
+                'setup_status': setup_status,
+                'detail': setup_detail or f'Camera rejected {transport.upper()} transport (461).',
             }
         if '200' in first_line:
             return {
                 'tcp_ok': True, 'rtsp_ok': True, 'status_code': 'rtsp_ok',
                 'auth_scheme': auth_scheme, 'auth_ok': True,
                 'latency_ms': tcp_latency, 'rtsp_response': first_line, 'codecs': codecs,
+                'setup_status': setup_status, 'play_status': play_status,
                 'detail': f'RTSP DESCRIBE succeeded ({first_line}, auth={auth_scheme}). Codecs: {", ".join(codecs) if codecs else "unknown"}',
             }
         if not first_line:
@@ -540,6 +620,7 @@ def run_camera_diagnostics(
         )
 
     # Probe TCP + RTSP handshake (for network scope, still verify TCP reachability cleanly)
+    is_worker_live = bool(active_worker_state and active_worker_state.get('running') and active_worker_state.get('status') == 'connected')
     probe = probe_rtsp_handshake(
         host,
         port,
@@ -547,6 +628,8 @@ def run_camera_diagnostics(
         '' if parsed['placeholder_credentials'] else parsed['username'],
         '' if parsed['placeholder_credentials'] else parsed['password'],
         timeout_s=max(1.5, min(6.0, connect_timeout_ms / 1000.0)),
+        probe_setup_play=bool(scope in ('rtsp', 'all') and not is_worker_live),
+        transport=transport,
     )
 
     report['tcp_check'] = {
@@ -591,6 +674,8 @@ def run_camera_diagnostics(
         'auth_scheme': probe.get('auth_scheme', 'none'),
         'auth_ok': probe.get('auth_ok', False),
         'response': probe.get('rtsp_response', ''),
+        'setup_status': probe.get('setup_status'),
+        'play_status': probe.get('play_status'),
         'codecs': codecs,
         'detail': probe.get('detail'),
     }
@@ -602,6 +687,13 @@ def run_camera_diagnostics(
         'ok': probe.get('rtsp_ok', False),
         'detail': probe.get('detail'),
     }
+    if probe.get('setup_status') or is_worker_live:
+        setup_line = probe.get('setup_status') or 'Active stream connected'
+        play_line = probe.get('play_status')
+        report['checks']['rtsp_setup_play'] = {
+            'ok': bool(probe.get('rtsp_ok') or is_worker_live) and ('503' not in setup_line and '461' not in setup_line),
+            'detail': f"SETUP: {setup_line}" + (f" · PLAY: {play_line}" if play_line else ''),
+        }
     report['checks']['codec_detection'] = {
         'ok': len(codecs) > 0,
         'detail': f'Detected SDP codec(s): {", ".join(codecs)}' if codecs else 'No SDP video codec parsed',

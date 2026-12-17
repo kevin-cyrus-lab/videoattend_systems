@@ -4,6 +4,8 @@ services:
     name: campusvision-app
     runtime: docker
     dockerfilePath: ./Dockerfile
+    branch: main
+    autoDeploy: true
     plan: starter
     healthCheckPath: /healthz
     disk:

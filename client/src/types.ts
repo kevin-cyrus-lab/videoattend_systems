@@ -31,6 +31,14 @@ export type CameraLiveState = {
   fps?: number
   processing_fps?: number
   latency_ms?: number
+  decode_ms?: number
+  p95_decode_ms?: number
+  connect_ms?: number | null
+  first_frame_ms?: number | null
+  dropped_frames?: number
+  active_consumers?: number
+  connection_profile?: string
+  hw_accel_active?: boolean
   resolution?: string
   last_frame_at?: string | null
   reconnect_attempts?: number
