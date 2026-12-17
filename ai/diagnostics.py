@@ -628,7 +628,7 @@ def run_camera_diagnostics(
         '' if parsed['placeholder_credentials'] else parsed['username'],
         '' if parsed['placeholder_credentials'] else parsed['password'],
         timeout_s=max(1.5, min(6.0, connect_timeout_ms / 1000.0)),
-        probe_setup_play=bool(scope in ('rtsp', 'all') and not is_worker_live),
+        probe_setup_play=bool(scope in ('rtsp', 'decoder', 'all') and not is_worker_live),
         transport=transport,
     )
 
@@ -753,17 +753,26 @@ def run_camera_diagnostics(
         effective_url = f'rtsp://{host}:{port}{parsed["path"]}'
 
     tr = transport if transport in ('tcp', 'udp') else 'tcp'
-    connect_us = max(1000000, int(connect_timeout_ms) * 1000)
-    os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = f'rtsp_transport;{tr}|stimeout;{connect_us}'
-
+    open_ms = max(8000, int(connect_timeout_ms))
+    read_ms = max(8000, int(read_timeout_ms))
+    connect_us = open_ms * 1000
     t0 = time.time()
     cap = None
     try:
-        cap = cv2.VideoCapture(effective_url, cv2.CAP_FFMPEG)
-        if hasattr(cv2, 'CAP_PROP_OPEN_TIMEOUT_MSEC'):
-            cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, int(connect_timeout_ms))
-        if hasattr(cv2, 'CAP_PROP_READ_TIMEOUT_MSEC'):
-            cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, int(read_timeout_ms))
+        for idx, opts in enumerate((
+            f'rtsp_transport;{tr}|stimeout;{connect_us}|analyzeduration;1500000|probesize;1500000',
+            f'rtsp_transport;{tr}|stimeout;{connect_us}',
+        )):
+            os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = opts
+            attempt_cap = cv2.VideoCapture(effective_url, cv2.CAP_FFMPEG)
+            if hasattr(cv2, 'CAP_PROP_OPEN_TIMEOUT_MSEC'):
+                attempt_cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, open_ms)
+            if hasattr(cv2, 'CAP_PROP_READ_TIMEOUT_MSEC'):
+                attempt_cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, read_ms)
+            if attempt_cap.isOpened() or idx == 1:
+                cap = attempt_cap
+                break
+            attempt_cap.release()
 
         if not cap.isOpened():
             decode_ms = round((time.time() - t0) * 1000, 1)

@@ -347,6 +347,8 @@ class CameraWorker:
             '' if val['placeholder_credentials'] else val['username'],
             '' if val['placeholder_credentials'] else val['password'],
             timeout_s=2.5,
+            probe_setup_play=True,
+            transport=self.transport,
         )
         if not probe.get('tcp_ok'):
             return 'network_unreachable', probe.get('detail', 'Camera unreachable')
@@ -364,20 +366,34 @@ class CameraWorker:
 
     def _open_rtsp_capture(self, url: str):
         tr = self.transport if self.transport in ('tcp', 'udp') else 'tcp'
-        connect_us = max(1000000, int(self.connect_timeout_ms) * 1000)
+        open_ms = max(8000, int(self.connect_timeout_ms))
+        read_ms = max(8000, int(self.read_timeout_ms))
+        connect_us = open_ms * 1000
         _, profile = self._resolve_profile()
-        ffmpeg_opts = profile['ffmpeg_flags'].format(tr=tr, us=connect_us)
-        with _FFMPEG_ENV_LOCK:
-            os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = ffmpeg_opts
-            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
-        if hasattr(cv2, 'CAP_PROP_BUFFERSIZE'):
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, int(profile.get('buffer_size', 1)))
-        if hasattr(cv2, 'CAP_PROP_OPEN_TIMEOUT_MSEC'):
-            cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, int(self.connect_timeout_ms))
-        if hasattr(cv2, 'CAP_PROP_READ_TIMEOUT_MSEC'):
-            cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, int(self.read_timeout_ms))
+        primary_opts = profile['ffmpeg_flags'].format(tr=tr, us=connect_us)
+        compat_opts = f'rtsp_transport;{tr}|stimeout;{connect_us}'
+        candidates = [primary_opts]
+        if compat_opts != primary_opts:
+            candidates.append(compat_opts)
+
+        cap = None
+        for idx, ffmpeg_opts in enumerate(candidates):
+            with _FFMPEG_ENV_LOCK:
+                os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = ffmpeg_opts
+                attempt_cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+            if hasattr(cv2, 'CAP_PROP_BUFFERSIZE'):
+                attempt_cap.set(cv2.CAP_PROP_BUFFERSIZE, int(profile.get('buffer_size', 1)))
+            if hasattr(cv2, 'CAP_PROP_OPEN_TIMEOUT_MSEC'):
+                attempt_cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, open_ms)
+            if hasattr(cv2, 'CAP_PROP_READ_TIMEOUT_MSEC'):
+                attempt_cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, read_ms)
+            if attempt_cap.isOpened() or idx == len(candidates) - 1:
+                cap = attempt_cap
+                break
+            attempt_cap.release()
+
         hw_active = False
-        if cap.isOpened() and hasattr(cv2, 'CAP_PROP_HW_ACCELERATION'):
+        if cap is not None and cap.isOpened() and hasattr(cv2, 'CAP_PROP_HW_ACCELERATION'):
             try:
                 hw_val = cap.get(cv2.CAP_PROP_HW_ACCELERATION)
                 hw_active = bool(hw_val and hw_val > 0)
@@ -517,18 +533,20 @@ class CameraWorker:
                             self.first_frame_ms = first_ms
                     got_first_frame = True
                     h, w = frame.shape[:2]
+                    ring_jpg = None
+                    if (now - self._last_ring_ts) >= 0.25:
+                        self._last_ring_ts = now
+                        snap = cv2.resize(frame, (640, max(1, int(h * 640 / w)))) if w > 640 else frame
+                        ok_r, r_jpg = cv2.imencode('.jpg', snap, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
+                        if ok_r:
+                            ring_jpg = r_jpg.tobytes()
                     with self.frame_lock:
                         self.latest_frame = frame
                         self.latest_frame_ts = now
                         self.frame_seq += 1
                         self._preview_cache.clear()
-                        if (now - self._last_ring_ts) >= 0.25:
-                            self._last_ring_ts = now
-                            rh, rw = frame.shape[:2]
-                            snap = cv2.resize(frame, (640, max(1, int(rh * 640 / rw)))) if rw > 640 else frame
-                            ok_r, r_jpg = cv2.imencode('.jpg', snap, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
-                            if ok_r:
-                                self.ring_buffer.append((now, r_jpg.tobytes()))
+                        if ring_jpg is not None:
+                            self.ring_buffer.append((now, ring_jpg))
                         self.frame_cond.notify_all()
                     fps_frames += 1
                     with self.state_lock:
