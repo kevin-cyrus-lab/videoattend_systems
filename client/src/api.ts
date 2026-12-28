@@ -58,7 +58,12 @@ export async function apiFetch<T = Record<string, unknown>>(
   }
   if (token) headers.Authorization = `Bearer ${token}`
 
-  const res = await fetch(`${API_BASE}${path}`, { ...options, headers })
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}${path}`, { ...options, headers })
+  } catch {
+    throw new Error(`Cannot reach backend API at ${API_BASE}. Make sure the Node backend server is running.`)
+  }
   const text = await res.text()
   let data: Record<string, unknown>
   try {
