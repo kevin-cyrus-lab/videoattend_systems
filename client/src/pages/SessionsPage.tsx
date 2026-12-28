@@ -11,11 +11,16 @@ type Props = {
   onSessionChange: () => void
 }
 
+type RoomOption = { id: number; code: string; name: string }
+
 export default function SessionsPage({ token, timezone, canManage, refreshTick, onSessionChange }: Props) {
   const [sessions, setSessions] = useState<SessionItem[]>([])
   const [subjects, setSubjects] = useState<SubjectItem[]>([])
+  const [rooms, setRooms] = useState<RoomOption[]>([])
   const [showCreate, setShowCreate] = useState(false)
   const [subjectId, setSubjectId] = useState('')
+  const [sessionClass, setSessionClass] = useState('CSE-A')
+  const [roomId, setRoomId] = useState('1')
   const [period, setPeriod] = useState(1)
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10))
   const [sessionName, setSessionName] = useState('')
@@ -23,15 +28,17 @@ export default function SessionsPage({ token, timezone, canManage, refreshTick, 
 
   const load = useCallback(async () => {
     try {
-      const [sessData, subjData] = await Promise.all([
+      const [sessData, subjData, hierData] = await Promise.all([
         apiFetch<SessionItem[]>('/sessions', token),
         apiFetch<SubjectItem[]>('/subjects', token),
+        apiFetch<{ rooms: RoomOption[] }>('/campus/hierarchy', token).catch(() => ({ rooms: [] })),
       ])
       if (Array.isArray(sessData)) setSessions(sessData)
       if (Array.isArray(subjData)) {
         setSubjects(subjData)
         setSubjectId((prev) => (prev || (subjData[0] ? String(subjData[0].id) : '')))
       }
+      if (Array.isArray(hierData?.rooms)) setRooms(hierData.rooms)
     } catch {
       // ignore
     }
@@ -49,6 +56,8 @@ export default function SessionsPage({ token, timezone, canManage, refreshTick, 
         method: 'POST',
         body: JSON.stringify({
           subject_id: Number(subjectId),
+          class: sessionClass,
+          room_id: Number(roomId),
           period: Number(period),
           date,
           session_name: sessionName || undefined,
@@ -61,6 +70,48 @@ export default function SessionsPage({ token, timezone, canManage, refreshTick, 
       onSessionChange()
     } catch (err) {
       setMsg(err instanceof Error ? err.message : 'Failed to create session')
+    }
+  }
+
+  async function launchDualEvaluation() {
+    setMsg('')
+    if (subjects.length === 0) {
+      setMsg('No subjects configured.')
+      return
+    }
+    const baseSubjId = Number(subjectId || subjects[0].id)
+    const today = new Date().toISOString().slice(0, 10)
+    const nextPeriod = Math.max(1, (sessions[0]?.period || 0) + 1)
+    try {
+      const s1 = await apiFetch<{ id: number }>('/sessions', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          subject_id: baseSubjId,
+          class: 'CSE-A',
+          room_id: 1,
+          period: nextPeriod,
+          date: today,
+          session_name: `CSE-A Classroom 1 (A-101) — P${nextPeriod}`,
+        }),
+      })
+      const s2 = await apiFetch<{ id: number }>('/sessions', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          subject_id: baseSubjId,
+          class: 'CSE-B',
+          room_id: 2,
+          period: nextPeriod,
+          date: today,
+          session_name: `CSE-B Classroom 2 (A-102) — P${nextPeriod}`,
+        }),
+      })
+      await apiFetch(`/sessions/${s1.id}/start`, token, { method: 'POST' })
+      await apiFetch(`/sessions/${s2.id}/start`, token, { method: 'POST' })
+      setMsg(`Started dual parallel sessions: #${s1.id} (CSE-A · A-101) & #${s2.id} (CSE-B · A-102).`)
+      void load()
+      onSessionChange()
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Could not launch dual evaluation sessions')
     }
   }
 
@@ -90,15 +141,20 @@ export default function SessionsPage({ token, timezone, canManage, refreshTick, 
       <div className="panel">
         <div className="panel-header">
           <div>
-            <h3 className="panel-title">Attendance Sessions &amp; Lifecycle Control</h3>
+            <h3 className="panel-title">Attendance Sessions &amp; Parallel Classroom Control</h3>
             <div style={{ fontSize: 12, color: '#94a3b8' }}>
-              Only an <strong>active</strong> session receives live Entry and Exit camera events.
+              Up to 1 <strong>active</strong> session per classroom room runs simultaneously. Cameras route by assigned Room.
             </div>
           </div>
           {canManage && (
-            <button className="btn btn-primary btn-sm" onClick={() => setShowCreate(true)}>
-              <Plus size={13} /> New Session
-            </button>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button className="btn btn-sm btn-emerald" onClick={() => { void launchDualEvaluation() }}>
+                <Play size={13} /> Start Dual Classrooms (CSE-A + CSE-B)
+              </button>
+              <button className="btn btn-primary btn-sm" onClick={() => setShowCreate(true)}>
+                <Plus size={13} /> New Session
+              </button>
+            </div>
           )}
         </div>
 
@@ -130,7 +186,7 @@ export default function SessionsPage({ token, timezone, canManage, refreshTick, 
                       {s.active_started_at ? `Started ${formatCampusDateTime(s.active_started_at, timezone)}` : 'Not yet started'}
                     </div>
                   </td>
-                  <td>{s.class} · P{s.period}</td>
+                  <td>{s.class} · P{s.period}{s.room_code ? ` · ${s.room_code}` : ''}</td>
                   <td className="mono">{s.date}</td>
                   <td>{s.operator_name || s.created_by || '—'}</td>
                   <td className="mono">{s.entry_count ?? 0} / {s.exit_count ?? 0} / <strong style={{ color: '#059669' }}>{s.currently_inside ?? 0}</strong></td>
@@ -186,9 +242,38 @@ export default function SessionsPage({ token, timezone, canManage, refreshTick, 
             <label className="field-label">Subject</label>
             <select value={subjectId} onChange={(e) => setSubjectId(e.target.value)}>
               {subjects.map((sb) => (
-                <option key={sb.id} value={sb.id}>{sb.name} ({sb.class}) — {sb.faculty}</option>
+                <option key={sb.id} value={sb.id}>{sb.name} — {sb.faculty}</option>
               ))}
             </select>
+            <div className="grid-2">
+              <div>
+                <label className="field-label">Class / Section</label>
+                <select
+                  value={sessionClass}
+                  onChange={(e) => {
+                    setSessionClass(e.target.value)
+                    if (e.target.value === 'CSE-B') setRoomId('2')
+                    else if (e.target.value === 'CSE-A') setRoomId('1')
+                  }}
+                >
+                  <option value="CSE-A">CSE-A</option>
+                  <option value="CSE-B">CSE-B</option>
+                </select>
+              </div>
+              <div>
+                <label className="field-label">Classroom / Room</label>
+                <select value={roomId} onChange={(e) => setRoomId(e.target.value)}>
+                  {rooms.length > 0
+                    ? rooms.map((r) => <option key={r.id} value={r.id}>{r.code} — {r.name}</option>)
+                    : (
+                      <>
+                        <option value="1">A-101 — Classroom 101</option>
+                        <option value="2">A-102 — Classroom 102</option>
+                      </>
+                    )}
+                </select>
+              </div>
+            </div>
             <label className="field-label">Custom Session Name (optional)</label>
             <input placeholder="e.g., Morning Lecture Demo" value={sessionName} onChange={(e) => setSessionName(e.target.value)} />
             <div className="grid-2">

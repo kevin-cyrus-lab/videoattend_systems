@@ -410,16 +410,67 @@ function createApp(db, options = {}) {
 
     const today = new Date().toISOString().slice(0, 10)
     const openReviewCases = db.prepare("SELECT COUNT(*) c FROM review_cases WHERE status IN ('open','in_review','more_evidence_requested','escalated')").get().c
+    const spoofAlertsOpen = db.prepare("SELECT COUNT(*) c FROM review_cases WHERE case_type IN ('spoof_alert','static_spoof_flag') AND status IN ('open','in_review')").get().c
+    const multiSampleStudents = db.prepare('SELECT COUNT(*) c FROM students WHERE active=1 AND COALESCE(biometric_count, 0) > 1').get().c
     const staffSubmissionsToday = db.prepare('SELECT COUNT(*) c FROM staff_verifications WHERE submitted_at >= ?').get(today).c
     const activeRecordings = db.prepare('SELECT COUNT(*) c FROM recordings').get().c
     const buildingsCount = db.prepare('SELECT COUNT(*) c FROM buildings').get().c
-    const activeSessionsCount = db.prepare("SELECT COUNT(*) c FROM sessions WHERE status='active' AND COALESCE(is_test_session,0)=0").get().c
+    const rooms = db.prepare('SELECT id, code, name, room_type, department FROM rooms ORDER BY id ASC').all()
+
+    // Concurrent multi-classroom active sessions breakdown (each room tracked independently)
+    const activeSessionsList = db.prepare(`
+      SELECT s.*, sb.name AS subject, sb.faculty, r.code AS room_code, r.name AS room_name
+      FROM sessions s
+      LEFT JOIN subjects sb ON sb.id = s.subject_id
+      LEFT JOIN rooms r ON r.id = s.room_id
+      WHERE s.status = 'active' ${includeTest ? '' : 'AND COALESCE(s.is_test_session,0)=0'}
+      ORDER BY COALESCE(s.room_id, 1) ASC, s.id ASC
+    `).all()
+
+    const concurrentSessions = activeSessionsList.map((s) => {
+      const sSummary = getSessionOccupancySummary(db, s.id)
+      const roomId = s.room_id || 1
+      const sCameras = cameras.filter((c) => Number(c.room_id || 1) === Number(roomId))
+      const sEvents = db.prepare(`
+        SELECT id, student_roll AS roll, student_name AS name, reg_no, camera_role, camera_uid,
+               event_type, track_id, confidence, lighting_status, liveness_flag,
+               event_status, occurred_at, 0 AS is_unknown
+        FROM attendance_events
+        WHERE session_id=?
+        UNION ALL
+        SELECT id, associated_roll AS roll, 'Unregistered Person' AS name, '' AS reg_no, camera_role, camera_uid,
+               camera_role AS event_type, track_id, detection_confidence AS confidence,
+               lighting_status, 'unavailable' AS liveness_flag, review_status AS event_status,
+               last_seen_at AS occurred_at, 1 AS is_unknown
+        FROM unknown_detections
+        WHERE session_id=? AND review_status != 'dismissed'
+        ORDER BY occurred_at DESC LIMIT 15
+      `).all(s.id, s.id)
+      const insideRoster = db.prepare(`
+        SELECT st.roll, st.name, st.reg_no, os.last_entry_at, os.last_confidence
+        FROM occupancy_state os
+        JOIN students st ON st.roll = os.student_roll
+        WHERE os.session_id=? AND os.state='inside'
+        ORDER BY os.last_entry_at DESC LIMIT 40
+      `).all(s.id)
+      return {
+        session: s,
+        summary: sSummary,
+        cameras: sCameras,
+        recentEvents: sEvents,
+        insideRoster,
+      }
+    })
+
+    const activeSessionsCount = activeSessionsList.length
     const onlineCameras = cameras.filter((c) => c.live?.status === 'connected').length
     const errorCameras = cameras.filter((c) => ['error', 'stream_unstable', 'network_unreachable', 'authentication_failed', 'decoder_unavailable'].includes(c.live?.status || c.live?.diagnostic_state || '')).length
 
     res.json({
       activeSession,
       displaySession,
+      concurrentSessions,
+      rooms,
       summary,
       recentEvents,
       timeline,
@@ -432,6 +483,8 @@ function createApp(db, options = {}) {
         activeRecordings,
         activeSessionsCount,
         openReviewCases,
+        spoofAlertsOpen,
+        multiSampleStudents,
         staffSubmissionsToday,
         buildingsCount,
       },
@@ -1105,26 +1158,29 @@ function createApp(db, options = {}) {
   // ══════════════════════════════════════════════════════
   app.get('/api/sessions', auth, (req, res) => {
     const rows = db.prepare(`
-      SELECT s.*, sb.name AS subject, sb.faculty,
+      SELECT s.*, sb.name AS subject, sb.faculty, r.code AS room_code, r.name AS room_name,
         (SELECT COUNT(*) FROM attendance_events ae WHERE ae.session_id=s.id AND ae.camera_role='entry') AS entry_count,
         (SELECT COUNT(*) FROM attendance_events ae WHERE ae.session_id=s.id AND ae.camera_role='exit') AS exit_count,
         (SELECT COUNT(*) FROM unknown_detections ud WHERE ud.session_id=s.id AND ud.review_status!='dismissed') AS unknown_count,
         (SELECT COUNT(*) FROM occupancy_state os WHERE os.session_id=s.id AND os.state='inside') AS currently_inside
       FROM sessions s
       LEFT JOIN subjects sb ON sb.id = s.subject_id
+      LEFT JOIN rooms r ON r.id = s.room_id
       ORDER BY s.id DESC
     `).all()
     res.json(rows)
   })
 
   app.get('/api/sessions/active', auth, (req, res) => {
-    const active = db.prepare(`
-      SELECT s.*, sb.name AS subject, sb.faculty
-      FROM sessions s LEFT JOIN subjects sb ON sb.id = s.subject_id
+    const activeList = db.prepare(`
+      SELECT s.*, sb.name AS subject, sb.faculty, r.code AS room_code, r.name AS room_name
+      FROM sessions s
+      LEFT JOIN subjects sb ON sb.id = s.subject_id
+      LEFT JOIN rooms r ON r.id = s.room_id
       WHERE s.status='active'
-      ORDER BY s.id DESC LIMIT 1
-    `).get()
-    res.json({ session: active || null })
+      ORDER BY s.id DESC
+    `).all()
+    res.json({ session: activeList[0] || null, sessions: activeList })
   })
 
   app.post('/api/sessions', auth, operatorOrAdmin, (req, res) => {
@@ -1136,6 +1192,8 @@ function createApp(db, options = {}) {
       start_time: startTime,
       end_time: endTime,
       class: clsOverride,
+      room_id: bodyRoomId,
+      building_id: bodyBuildingId,
       is_test_session: isTestSession,
       notes,
     } = req.body || {}
@@ -1143,30 +1201,42 @@ function createApp(db, options = {}) {
     if (!sb || !period || !date) {
       return res.status(400).json({ error: 'Subject, period, and date are required' })
     }
+    const effectiveClass = clsOverride || sb.class
+    let roomId = bodyRoomId ? Number(bodyRoomId) : null
+    if (!roomId) {
+      roomId = effectiveClass === 'CSE-B' ? 2 : 1
+    }
+    const roomRow = db.prepare('SELECT id, building_id FROM rooms WHERE id=?').get(roomId)
+    const finalRoomId = roomRow ? roomRow.id : null
+    const finalBuildingId = bodyBuildingId ? Number(bodyBuildingId) : (roomRow ? roomRow.building_id : 1)
     const me = userName(req.user.id)
     try {
       const info = db.prepare(`
         INSERT INTO sessions(
           class, subject_id, period, date, status, created_by,
-          session_name, start_time, end_time, operator_name, is_test_session, notes
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+          session_name, start_time, end_time, operator_name, is_test_session, room_id, building_id, notes
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       `).run(
-        clsOverride || sb.class,
+        effectiveClass,
         sb.id,
         Number(period),
         date,
         'scheduled',
         me,
-        sessionName || `${sb.name} - Period ${period}`,
+        sessionName || `${sb.name} (${effectiveClass}) - Period ${period}`,
         startTime || null,
         endTime || null,
         me,
         isTestSession ? 1 : 0,
+        finalRoomId,
+        finalBuildingId,
         notes || null
       )
       const created = db.prepare(`
-        SELECT s.*, sb.name AS subject, sb.faculty
-        FROM sessions s LEFT JOIN subjects sb ON sb.id = s.subject_id
+        SELECT s.*, sb.name AS subject, sb.faculty, r.code AS room_code, r.name AS room_name
+        FROM sessions s
+        LEFT JOIN subjects sb ON sb.id = s.subject_id
+        LEFT JOIN rooms r ON r.id = s.room_id
         WHERE s.id=?
       `).get(info.lastInsertRowid)
       addAudit(me, `Created session #${info.lastInsertRowid}: ${created.session_name}`)
@@ -1184,14 +1254,19 @@ function createApp(db, options = {}) {
     const now = new Date().toISOString()
     const me = userName(req.user.id)
     db.transaction(() => {
-      // Stop any other currently active session of the same test/real mode so events never land in wrong session
-      db.prepare("UPDATE sessions SET status='stopped', ended_at=COALESCE(ended_at, ?) WHERE status='active' AND COALESCE(is_test_session,0)=? AND id!=?")
-        .run(now, sess.is_test_session ? 1 : 0, sess.id)
+      // Stop ONLY conflicting active session in the same classroom room (or same class if roomless) so 2 classrooms run in parallel
+      if (sess.room_id) {
+        db.prepare("UPDATE sessions SET status='stopped', ended_at=COALESCE(ended_at, ?) WHERE status='active' AND COALESCE(is_test_session,0)=? AND room_id=? AND id!=?")
+          .run(now, sess.is_test_session ? 1 : 0, sess.room_id, sess.id)
+      } else {
+        db.prepare("UPDATE sessions SET status='stopped', ended_at=COALESCE(ended_at, ?) WHERE status='active' AND COALESCE(is_test_session,0)=? AND room_id IS NULL AND class=? AND id!=?")
+          .run(now, sess.is_test_session ? 1 : 0, sess.class, sess.id)
+      }
       db.prepare("UPDATE sessions SET status='active', active_started_at=COALESCE(active_started_at, ?), operator_name=? WHERE id=?")
         .run(now, me, sess.id)
     })()
 
-    addAudit(me, `Started live attendance session #${sess.id}`)
+    addAudit(me, `Started live attendance session #${sess.id} (${sess.class}${sess.room_id ? ` room #${sess.room_id}` : ''})`)
     broadcast('session_update', { sessionId: sess.id, status: 'active' })
     res.json({ ok: true, status: 'active' })
   })
@@ -1211,8 +1286,13 @@ function createApp(db, options = {}) {
     if (sess.status === 'final') return res.status(409).json({ error: 'Finalized session cannot resume' })
     const now = new Date().toISOString()
     db.transaction(() => {
-      db.prepare("UPDATE sessions SET status='stopped', ended_at=COALESCE(ended_at, ?) WHERE status='active' AND COALESCE(is_test_session,0)=? AND id!=?")
-        .run(now, sess.is_test_session ? 1 : 0, sess.id)
+      if (sess.room_id) {
+        db.prepare("UPDATE sessions SET status='stopped', ended_at=COALESCE(ended_at, ?) WHERE status='active' AND COALESCE(is_test_session,0)=? AND room_id=? AND id!=?")
+          .run(now, sess.is_test_session ? 1 : 0, sess.room_id, sess.id)
+      } else {
+        db.prepare("UPDATE sessions SET status='stopped', ended_at=COALESCE(ended_at, ?) WHERE status='active' AND COALESCE(is_test_session,0)=? AND room_id IS NULL AND class=? AND id!=?")
+          .run(now, sess.is_test_session ? 1 : 0, sess.class, sess.id)
+      }
       db.prepare("UPDATE sessions SET status='active' WHERE id=?").run(sess.id)
     })()
     addAudit(userName(req.user.id), `Resumed session #${sess.id}`)

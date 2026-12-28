@@ -78,7 +78,7 @@ export default function OverviewPage({ token, isAdmin, overview, ticket, timezon
     return <div className="card">Loading operations telemetry…</div>
   }
 
-  const { activeSession, displaySession, summary, timeline, campusStats, ai } = overview
+  const { activeSession, displaySession, concurrentSessions = [], summary, timeline, campusStats, ai } = overview
   const shownSession = activeSession || displaySession
   const matrixCameras = filteredCameras.slice(0, 4)
 
@@ -140,18 +140,134 @@ export default function OverviewPage({ token, isAdmin, overview, ticket, timezon
           tone="ok"
         />
         <StatCard
-          label="Pending Reviews"
+          label="Pending Reviews & Spoof"
           value={campusStats?.openReviewCases ?? openReviews.length}
-          sub={`${summary.unknownUniqueTracks} unknown track(s) (${summary.unreviewedUnknowns} unreviewed)`}
+          sub={`${summary.unknownUniqueTracks} unknown · ${campusStats?.spoofAlertsOpen ?? 0} spoof alert(s)`}
           tone={(campusStats?.openReviewCases ?? openReviews.length) > 0 ? 'warn' : 'neutral'}
         />
         <StatCard
-          label="Staff Verifications"
-          value={campusStats?.staffSubmissionsToday ?? staffClips.length}
-          sub={`${campusStats?.activeRecordings ?? 0} CCTV clip(s) archived`}
+          label="Occlusion & Staff Sync"
+          value={`${campusStats?.multiSampleStudents ?? 0} multi-pose`}
+          sub={`${campusStats?.staffSubmissionsToday ?? staffClips.length} staff clip(s) · ${campusStats?.activeRecordings ?? 0} CCTV`}
           tone="accent"
         />
       </div>
+
+      {/* PHASE II PARALLEL DUAL-CLASSROOM LIVE OPERATIONS BOARD */}
+      {concurrentSessions.length > 0 && (
+        <div className="card" style={{ marginBottom: 14 }}>
+          <div className="card-header">
+            <div>
+              <h3 className="card-title"><Activity size={15} color="#10b981" /> Parallel Classroom Live Monitor ({concurrentSessions.length} Active Room{concurrentSessions.length > 1 ? 's' : ''})</h3>
+              <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+                Independent entry/exit telemetry, registered headcount, and unregistered detections separated per classroom.
+              </div>
+            </div>
+            <button className="btn btn-sm" onClick={() => onNavigate('Sessions')}>Manage Parallel Sessions</button>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: concurrentSessions.length >= 2 ? 'repeat(auto-fit, minmax(420px, 1fr))' : '1fr', gap: 12 }}>
+            {concurrentSessions.map((clsState, cIdx) => {
+              const s = clsState.session
+              const sum = clsState.summary
+              return (
+                <div key={s.id} style={{ background: 'var(--surface-2)', border: '1px solid var(--border-strong)', borderRadius: 8, padding: 12 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 13.5 }}>
+                        Classroom {cIdx + 1}: {s.class} {s.room_code ? `• ${s.room_code}` : ''}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+                        {s.subject || s.session_name} • Period {s.period} {s.room_name ? `• ${s.room_name}` : ''}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <StatusBadge label={`LIVE • ${sum.attendancePct}%`} tone="ok" />
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6, marginBottom: 10 }}>
+                    <div className="stat-tile">
+                      <div style={{ fontSize: 9.5, color: 'var(--dim)', fontWeight: 700 }}>REGISTERED IN</div>
+                      <div className="mono" style={{ fontSize: 16, fontWeight: 700, color: '#34d399' }}>
+                        {sum.registeredInside}<span style={{ fontSize: 11, color: 'var(--dim)' }}>/{sum.totalRegistered}</span>
+                      </div>
+                    </div>
+                    <div className="stat-tile">
+                      <div style={{ fontSize: 9.5, color: 'var(--dim)', fontWeight: 700 }}>UNREGISTERED</div>
+                      <div className="mono" style={{ fontSize: 16, fontWeight: 700, color: sum.unknownInsideEstimate > 0 ? '#f87171' : 'var(--text)' }}>
+                        {sum.unknownInsideEstimate}
+                      </div>
+                    </div>
+                    <div className="stat-tile">
+                      <div style={{ fontSize: 9.5, color: 'var(--dim)', fontWeight: 700 }}>TOTAL INSIDE</div>
+                      <div className="mono" style={{ fontSize: 16, fontWeight: 700, color: '#60a5fa' }}>
+                        {sum.currentlyInsideTotalEstimate}
+                      </div>
+                    </div>
+                    <div className="stat-tile">
+                      <div style={{ fontSize: 9.5, color: 'var(--dim)', fontWeight: 700 }}>IN / OUT</div>
+                      <div className="mono" style={{ fontSize: 14, fontWeight: 700 }}>
+                        {sum.totalEntries} / {sum.totalExits}
+                      </div>
+                    </div>
+                  </div>
+
+                  {clsState.cameras.length > 0 && (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 8, marginBottom: 8 }}>
+                      {clsState.cameras.slice(0, 2).map((cam) => {
+                        const uid = cam.camera_uid || cam.role
+                        const live = cam.live
+                        const ok = live?.status === 'connected' || live?.status === 'test_mode'
+                        return (
+                          <div key={uid} className={`vms-tile ${ok ? 'status-connected' : 'status-error'}`}>
+                            <div className="vms-tile-bar">
+                              <span style={{ fontSize: 11, fontWeight: 600 }}>{cam.name}</span>
+                              <StatusBadge label={cam.role.toUpperCase()} tone={cam.role === 'entry' ? 'ok' : 'warn'} />
+                            </div>
+                            <div className="video-stage" style={{ minHeight: 110, border: 'none', borderRadius: 0 }}>
+                              {ok && ticket ? (
+                                <img src={mediaStreamUrl(uid, ticket, 480)} alt={cam.name} />
+                              ) : (
+                                <div className="mono" style={{ fontSize: 10, color: 'var(--dim)', padding: 10 }}>
+                                  {live?.status || 'offline'} • {cam.ip_address}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+
+                  <div style={{ fontSize: 11, color: 'var(--dim)', marginBottom: 4, fontWeight: 600 }}>
+                    Recent Classroom Events ({clsState.recentEvents.length})
+                  </div>
+                  {clsState.recentEvents.length === 0 ? (
+                    <div style={{ fontSize: 11, color: 'var(--dim)', padding: '6px 8px', background: 'var(--surface)', borderRadius: 4 }}>
+                      Awaiting doorway detections for {s.class}...
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 130, overflowY: 'auto' }}>
+                      {clsState.recentEvents.slice(0, 6).map((ev, eIdx) => (
+                        <div key={`${s.id}-${ev.id}-${eIdx}`} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, padding: '4px 8px', background: 'var(--surface)', borderRadius: 4, border: '1px solid var(--border)' }}>
+                          <span>
+                            <strong style={{ color: ev.is_unknown ? '#f87171' : 'var(--text)' }}>
+                              {ev.is_unknown ? 'Unregistered Person' : ev.name}
+                            </strong>
+                            {' '}• {ev.camera_role.toUpperCase()} ({Math.round(ev.confidence || 0)}%)
+                          </span>
+                          <span className="mono" style={{ color: 'var(--dim)' }}>{formatCampusTime(ev.occurred_at, timezone)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
 
       {/* SECTION A (Live Camera Previews) & SECTION B (Recent AI Detection Events) */}
       <div className="grid-2" style={{ gridTemplateColumns: 'minmax(0, 1.3fr) minmax(0, 1fr)', alignItems: 'start', marginBottom: 14 }}>

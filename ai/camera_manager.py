@@ -662,16 +662,21 @@ class CameraWorker:
 
         for d in dets:
             x, y, w, h = [int(v * scale) for v in d['bbox']]
-            if d['matched']:
+            occ = d.get('occlusion_hint', 'none')
+            occ_tag = ' [MASK]' if occ == 'mask_suspected' else (' [CAP/GLASS]' if occ == 'eyewear_or_cap' else '')
+            if d.get('liveness_flag') == 'spoof_suspected' or d.get('emitted_state') == 'spoof_blocked':
+                color = (0, 0, 255)
+                label = f"SPOOF BLOCKED [{d['track_id']}]"
+            elif d['matched']:
                 color = (34, 197, 94)
-                label = f"{d['name'].split(' ')[0]} ({d['confidence']:.0f}%) [{d['track_id']}]"
+                label = f"{d['name'].split(' ')[0]} ({d['confidence']:.0f}%){occ_tag} [{d['track_id']}]"
             elif not d['usable']:
                 color = (245, 158, 11)
                 issue = ','.join(d.get('issues') or []) or 'low_quality'
                 label = f"{issue} [{d['track_id']}]"
             else:
                 color = (239, 68, 68)
-                label = f"UNKNOWN [{d['track_id']}]"
+                label = f"UNKNOWN{occ_tag} [{d['track_id']}]"
 
             cv2.rectangle(img, (x, y), (x + w, y + h), color, 2)
             cv2.putText(img, label, (x, max(18, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)

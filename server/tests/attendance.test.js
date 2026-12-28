@@ -472,3 +472,119 @@ test('CampusVision VMS: multi-camera CRUD, groups, staff verification upload + S
     cleanup()
   }
 })
+
+test('Phase II: Dual concurrent classroom sessions, strict camera-room routing, and anti-spoof blocking', async () => {
+  const { db, cleanup } = makeTempDb(false)
+  db.prepare("INSERT INTO students(roll,student_id,reg_no,name,class,dept,year,active) VALUES(10,'SRM-10','9111010','ClassA Student','CSE-A','CSE','Second Year',1)").run()
+  db.prepare("INSERT INTO students(roll,student_id,reg_no,name,class,dept,year,active) VALUES(20,'SRM-20','9111020','ClassB Student','CSE-B','CSE','Second Year',1)").run()
+
+  const srv = await startTestServer(db)
+  try {
+    const admin = await fetch(`${srv.baseUrl}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@demo', password: 'admin123' }),
+    }).then((r) => r.json())
+
+    // Register Room 2 Entry & Exit cameras
+    const c2In = await fetch(`${srv.baseUrl}/api/cameras`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Room2 Entry', role: 'entry', room_id: 2, ip_address: '172.33.15.103', camera_uid: 'room2-entry' }),
+    })
+    assert.equal(c2In.status, 200)
+
+    const c2Out = await fetch(`${srv.baseUrl}/api/cameras`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Room2 Exit', role: 'exit', room_id: 2, ip_address: '172.33.15.104', camera_uid: 'room2-exit' }),
+    })
+    assert.equal(c2Out.status, 200)
+
+    // Create & start parallel sessions for Room 1 (CSE-A) and Room 2 (CSE-B)
+    const subj = db.prepare('SELECT id FROM subjects LIMIT 1').get()
+    const today = new Date().toISOString().slice(0, 10)
+    const s1 = await fetch(`${srv.baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subject_id: subj.id, class: 'CSE-A', room_id: 1, period: 1, date: today }),
+    }).then((r) => r.json())
+    const s2 = await fetch(`${srv.baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subject_id: subj.id, class: 'CSE-B', room_id: 2, period: 1, date: today }),
+    }).then((r) => r.json())
+
+    await fetch(`${srv.baseUrl}/api/sessions/${s1.id}/start`, { method: 'POST', headers: { Authorization: `Bearer ${admin.token}` } })
+    await fetch(`${srv.baseUrl}/api/sessions/${s2.id}/start`, { method: 'POST', headers: { Authorization: `Bearer ${admin.token}` } })
+
+    const activeRows = db.prepare("SELECT id, room_id, status FROM sessions WHERE status='active'").all()
+    assert.equal(activeRows.length, 2, 'Both classrooms must remain active simultaneously')
+
+    // Route event from Room 1 Entry camera -> lands ONLY in Room 1 session
+    const ev1 = await fetch(`${srv.baseUrl}/api/internal/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event_uid: 'dual-ev-1',
+        camera_uid: 'entry',
+        camera_role: 'entry',
+        event_type: 'entry',
+        is_unknown: false,
+        roll: 10,
+        confidence: 92,
+      }),
+    }).then((r) => r.json())
+    assert.equal(ev1.sessionId, s1.id)
+
+    // Route unknown person from Room 2 Entry camera -> lands ONLY in Room 2 session
+    const ev2 = await fetch(`${srv.baseUrl}/api/internal/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event_uid: 'dual-unk-2',
+        camera_uid: 'room2-entry',
+        camera_role: 'entry',
+        event_type: 'entry',
+        is_unknown: true,
+        track_id: 'ROOM2-T0001',
+        detection_confidence: 88,
+      }),
+    }).then((r) => r.json())
+    assert.equal(ev2.sessionId, s2.id)
+
+    // Spoof event on Room 2 -> creates spoof_alert review case WITHOUT marking Roll 20 inside
+    const spoofRes = await fetch(`${srv.baseUrl}/api/internal/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event_uid: 'dual-spoof-2',
+        camera_uid: 'room2-entry',
+        camera_role: 'entry',
+        event_type: 'spoof_alert',
+        liveness_flag: 'spoof_suspected',
+        roll: 20,
+        confidence: 81,
+      }),
+    }).then((r) => r.json())
+    assert.equal(spoofRes.kind, 'spoof_blocked')
+    assert.equal(spoofRes.summary.registeredInside, 0, 'Spoofed student must NOT be marked inside')
+    const spoofCase = db.prepare("SELECT * FROM review_cases WHERE session_id=? AND case_type='spoof_alert'").get(s2.id)
+    assert.ok(spoofCase)
+
+    // Overview must report BOTH concurrent classroom dashboards independently
+    const ov = await fetch(`${srv.baseUrl}/api/overview`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    }).then((r) => r.json())
+    assert.equal(ov.concurrentSessions.length, 2)
+    const c1Ov = ov.concurrentSessions.find((c) => c.session.id === s1.id)
+    const c2Ov = ov.concurrentSessions.find((c) => c.session.id === s2.id)
+    assert.equal(c1Ov.summary.registeredInside, 1)
+    assert.equal(c1Ov.summary.unknownInsideEstimate, 0)
+    assert.equal(c2Ov.summary.registeredInside, 0)
+    assert.equal(c2Ov.summary.unknownInsideEstimate, 1)
+  } finally {
+    await srv.close()
+    cleanup()
+  }
+})

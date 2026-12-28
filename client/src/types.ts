@@ -108,10 +108,27 @@ export type SessionItem = {
   active_started_at?: string
   ended_at?: string
   is_test_session?: number
+  room_id?: number | null
+  room_code?: string
+  room_name?: string
   entry_count?: number
   exit_count?: number
   unknown_count?: number
   currently_inside?: number
+}
+
+export type ConcurrentClassroomState = {
+  session: SessionItem
+  summary: OccupancySummary
+  cameras: CameraConfigItem[]
+  recentEvents: LiveEventRow[]
+  insideRoster: Array<{
+    roll: number
+    name: string
+    reg_no?: string
+    last_entry_at?: string | null
+    last_confidence?: number
+  }>
 }
 
 export type OccupancySummary = {
@@ -159,6 +176,8 @@ export type TimelinePoint = {
 export type OverviewResponse = {
   activeSession: SessionItem | null
   displaySession?: SessionItem | null
+  concurrentSessions?: ConcurrentClassroomState[]
+  rooms?: Array<{ id: number; code: string; name: string; room_type?: string; department?: string }>
   summary: OccupancySummary
   recentEvents: LiveEventRow[]
   timeline: TimelinePoint[]
@@ -171,6 +190,8 @@ export type OverviewResponse = {
     activeRecordings: number
     activeSessionsCount: number
     openReviewCases: number
+    spoofAlertsOpen?: number
+    multiSampleStudents?: number
     staffSubmissionsToday: number
     buildingsCount: number
   }

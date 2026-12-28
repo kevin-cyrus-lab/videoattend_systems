@@ -330,9 +330,12 @@ export default function StudentsPage({ token, isAdmin }: Props) {
                   <label className="field-label">Sample Pose Label</label>
                   <select value={sampleLabel} onChange={(e) => setSampleLabel(e.target.value)}>
                     <option value="front_neutral">Front Neutral</option>
+                    <option value="with_mask">Wearing Face Mask</option>
+                    <option value="cooling_glass">Sunglasses / Cooling Glass</option>
+                    <option value="with_cap">Wearing Cap / Hat</option>
                     <option value="slight_left">Slight Left Angle</option>
                     <option value="slight_right">Slight Right Angle</option>
-                    <option value="glasses_or_lighting">Alternate Lighting</option>
+                    <option value="low_light">Low-Light / Alternate Lighting</option>
                   </select>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, paddingBottom: 4 }}>

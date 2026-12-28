@@ -23,7 +23,7 @@ from camera_manager import CameraWorker, EventDispatcher  # noqa: E402
 from config import DEFAULT_SETTINGS, mask_rtsp_url  # noqa: E402
 from diagnostics import probe_onvif_endpoint, probe_rtsp_handshake, run_camera_diagnostics, validate_rtsp_url  # noqa: E402
 from media_adapter import analyze_staff_video_file, evaluate_video_infrastructure, generate_mediamtx_config  # noqa: E402
-from vision import CameraTracker, FaceEngine, classify_lighting, enhance_low_light_frame  # noqa: E402
+from vision import CameraTracker, FaceEngine, classify_lighting, detect_occlusion_hint, enhance_low_light_frame  # noqa: E402
 
 
 def load_sample_student_images(limit=3):
@@ -489,6 +489,45 @@ class TestAIPipeline(unittest.TestCase):
 
         w.stop()
         disp.stop_event.set()
+
+    def test_occlusion_hint_multi_frame_fusion_and_spoof_block(self):
+        # Lower-face uniform dark/smooth band -> mask_suspected
+        mask_crop = np.full((64, 64, 3), 120, dtype=np.uint8)
+        cv2.circle(mask_crop, (20, 18), 4, (20, 20, 20), -1)
+        cv2.circle(mask_crop, (44, 18), 4, (250, 250, 250), -1)
+        cv2.line(mask_crop, (14, 16), (50, 24), (30, 30, 30), 2)
+        self.assertEqual(detect_occlusion_hint(mask_crop), 'mask_suspected')
+
+        # Upper-face sunglasses/dark visor + crisp lower face -> eyewear_or_cap
+        sunglass_crop = np.full((64, 64, 3), 25, dtype=np.uint8)
+        sunglass_crop[34:62, :] = 175
+        cv2.line(sunglass_crop, (18, 46), (46, 46), (40, 40, 40), 2)
+        cv2.line(sunglass_crop, (20, 52), (44, 54), (20, 20, 20), 2)
+        self.assertEqual(detect_occlusion_hint(sunglass_crop), 'eyewear_or_cap')
+
+        # Verify rigid static image across >= 2.0s triggers spoof_alert and blocks confirmation
+        tracker = CameraTracker('entry')
+        s_copy = dict(self.settings)
+        s_copy['confirmation_frames'] = 3
+
+        # Simulate static identical frame holding > 2.0s
+        res1 = tracker.update(self.enrolled_img, self.engine, s_copy)
+        self.assertGreater(len(res1['detections']), 0)
+        tid = res1['detections'][0]['track_id']
+        # Backdate history start by 2.3s cleanly with real identical bbox & landmarks (stationary photo replay)
+        tr = tracker.tracks[tid]
+        base_b = tr['bbox_history'][0]
+        base_lm = tr['landmark_history'][0]
+        tr['bbox_history'] = [(time.time() - 2.3 + i * 0.4, base_b[1], base_b[2], base_b[3], base_b[4]) for i in range(5)]
+        tr['landmark_history'] = [list(base_lm) for _ in range(5)]
+
+        res_spoof = tracker.update(self.enrolled_img, self.engine, s_copy)
+        self.assertTrue(
+            any(ev.get('event_type') == 'spoof_alert' and ev.get('liveness_flag') == 'spoof_suspected' for ev in res_spoof['events'])
+            or tracker.tracks[tid]['liveness_flag'] == 'spoof_suspected'
+        )
+        # Normal confirmed entry must NOT have fired while spoof_blocked
+        self.assertFalse(any(ev.get('event_type') == 'entry' for ev in res_spoof['events']))
 
 
 if __name__ == '__main__':

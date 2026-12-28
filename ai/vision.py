@@ -53,6 +53,27 @@ def compute_blur_score(face_crop: np.ndarray) -> float:
     return float(cv2.Laplacian(norm, cv2.CV_64F).var())
 
 
+def detect_occlusion_hint(face_crop: np.ndarray) -> str:
+    """Fast lightweight upper-vs-lower face texture heuristic for mask/eyewear/cap conditions."""
+    if face_crop is None or face_crop.size == 0 or face_crop.shape[0] < 24 or face_crop.shape[1] < 24:
+        return 'none'
+    gray = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY) if len(face_crop.shape) == 3 else face_crop
+    norm = cv2.resize(gray, (64, 64), interpolation=cv2.INTER_AREA)
+    upper = norm[8:30, 8:56]
+    lower = norm[36:58, 10:54]
+    upper_var = float(cv2.Laplacian(upper, cv2.CV_64F).var())
+    lower_var = float(cv2.Laplacian(lower, cv2.CV_64F).var())
+    upper_std = float(np.std(upper))
+    lower_std = float(np.std(lower))
+    upper_luma = float(np.mean(upper))
+
+    if upper_var > 20.0 and lower_var < upper_var * 0.32 and lower_std < 26.0:
+        return 'mask_suspected'
+    if lower_var > 20.0 and (upper_luma < 44.0 or (upper_var < lower_var * 0.32 and upper_std < 26.0)):
+        return 'eyewear_or_cap'
+    return 'none'
+
+
 def bbox_iou(a, b) -> float:
     ax1, ay1, aw, ah = a
     bx1, by1, bw, bh = b
@@ -113,9 +134,12 @@ class FaceEngine:
 
         blur = compute_blur_score(crop)
         face_luma = compute_luma(crop)
+        occlusion_hint = detect_occlusion_hint(crop)
         min_sz = int(settings.get('min_face_size_px', 48))
         blur_th = float(settings.get('blur_threshold', 45.0))
         low_luma_th = float(settings.get('low_light_luma_threshold', 55.0))
+        min_score = float(settings.get('min_face_score', 0.80))
+        occ_floor = max(0.55, min_score - 0.14)
 
         issues = []
         if min(w, h) < min_sz:
@@ -124,8 +148,11 @@ class FaceEngine:
             issues.append('blurry')
         if face_luma < low_luma_th:
             issues.append('low_light')
-        if det_score < float(settings.get('min_face_score', 0.80)):
-            issues.append('low_detection_confidence')
+        if det_score < min_score:
+            if occlusion_hint != 'none' and det_score >= occ_floor and ('blurry' not in issues) and ('face_too_small' not in issues):
+                issues.append(occlusion_hint)
+            else:
+                issues.append('low_detection_confidence')
 
         # Composite quality score 0..100
         size_score = min(1.0, min(w, h) / max(min_sz * 2.0, 1.0))
@@ -141,6 +168,7 @@ class FaceEngine:
             'luma_score': round(face_luma, 1),
             'face_size': min(w, h),
             'quality_score': quality_score,
+            'occlusion_hint': occlusion_hint,
             'issues': issues,
             'usable': usable,
             'crop': crop,
@@ -397,7 +425,8 @@ class CameraTracker:
             proc_img, enhanced_applied = enhance_low_light_frame(img, luma, low_luma_th)
 
         min_score = float(settings.get('min_face_score', 0.72))
-        recovery_score = max(0.45, min(min_score - 0.18, 0.56))
+        occ_floor = max(0.55, min_score - 0.14)
+        recovery_score = max(0.45, min(occ_floor - 0.08, 0.56))
         raw_faces = engine.detect_faces(proc_img, min_score=recovery_score)
         ih, iw = proc_img.shape[:2]
 
@@ -412,8 +441,8 @@ class CameraTracker:
                     zone_faces.append(f)
             raw_faces = zone_faces
 
-        faces = [f for f in raw_faces if len(f) < 15 or float(f[14]) >= min_score]
-        low_faces = [f for f in raw_faces if len(f) >= 15 and float(f[14]) < min_score]
+        faces = [f for f in raw_faces if len(f) < 15 or float(f[14]) >= occ_floor]
+        low_faces = [f for f in raw_faces if len(f) >= 15 and float(f[14]) < occ_floor]
 
         # Map detected faces back to full-resolution frame when available so SFace & quality run on native pixels
         eval_img = full_img if full_img is not None else proc_img
@@ -493,11 +522,15 @@ class CameraTracker:
                         'best_quality': ass['quality_score'],
                         'best_match_conf': 0.0,
                         'last_embedding': feat,
-                        'emitted_state': 'pending',  # pending | confirmed_known | confirmed_unknown | cooldown_suppressed
+                        'embedding_buffer': [],
+                        'occlusion_hint': ass.get('occlusion_hint', 'none'),
+                        'occluded_observations': 0,
+                        'emitted_state': 'pending',  # pending | confirmed_known | confirmed_unknown | cooldown_suppressed | spoof_blocked
                         'emitted_roll': None,
                         'unknown_uid': None,
                         'last_heartbeat': 0.0,
                         'bbox_history': [],
+                        'landmark_history': [],
                         'liveness_flag': 'experimental_heuristic_only',
                         'best_crop_b64': None,
                     }
@@ -509,18 +542,59 @@ class CameraTracker:
                 tr['observations'] += 1
                 tr['best_det_conf'] = max(tr['best_det_conf'], ass['det_score'])
                 tr['best_quality'] = max(tr['best_quality'], ass['quality_score'])
+                if ass.get('occlusion_hint', 'none') != 'none':
+                    tr['occlusion_hint'] = ass['occlusion_hint']
+                    if ass['occlusion_hint'] in ass.get('issues', []):
+                        tr['occluded_observations'] += 1
+
                 if feat is not None:
                     tr['last_embedding'] = feat
+                    norm_val = float(np.linalg.norm(feat))
+                    if norm_val > 1e-6:
+                        tr['embedding_buffer'].append(feat / norm_val)
+                        if len(tr['embedding_buffer']) > 5:
+                            tr['embedding_buffer'].pop(0)
+                    # Multi-frame temporal embedding fusion improves accuracy under masks, caps & motion
+                    if len(tr['embedding_buffer']) >= 2:
+                        fused_raw = np.mean(np.vstack(tr['embedding_buffer']), axis=0, keepdims=True).astype(np.float32)
+                        fused_norm = float(np.linalg.norm(fused_raw))
+                        if fused_norm > 1e-6:
+                            fused_match = engine.match_embedding(fused_raw / fused_norm, settings, lighting_status=lighting_status)
+                            if fused_match['matched'] and (not match_res['matched'] or fused_match['confidence'] > match_res['confidence']):
+                                match_res = fused_match
+
                 tr['bbox_history'].append((now, bbox[0], bbox[1], bbox[2], bbox[3]))
                 if len(tr['bbox_history']) > 12:
                     tr['bbox_history'].pop(0)
 
-                # Experimental static-photo heuristic ONLY for review flagging (never auto-rejects)
+                if len(face) >= 14 and bbox[2] > 0 and bbox[3] > 0:
+                    lm_rel = [
+                        (float(face[4]) - bbox[0]) / bbox[2], (float(face[5]) - bbox[1]) / bbox[3],
+                        (float(face[6]) - bbox[0]) / bbox[2], (float(face[7]) - bbox[1]) / bbox[3],
+                        (float(face[8]) - bbox[0]) / bbox[2], (float(face[9]) - bbox[1]) / bbox[3],
+                    ]
+                    tr['landmark_history'].append(lm_rel)
+                    if len(tr['landmark_history']) > 12:
+                        tr['landmark_history'].pop(0)
+
+                # Anti-spoof static-photo/screen heuristic (zero micro-motion + flat landmark parallax >= 2s)
                 if len(tr['bbox_history']) >= 5 and (now - tr['bbox_history'][0][0]) >= 2.0:
                     xs = [b[1] for b in tr['bbox_history']]
                     ys = [b[2] for b in tr['bbox_history']]
-                    if (max(xs) - min(xs)) < 1.5 and (max(ys) - min(ys)) < 1.5:
-                        tr['liveness_flag'] = 'suspicious_static_review'
+                    bbox_span_ok = (max(xs) - min(xs)) < 1.5 and (max(ys) - min(ys)) < 1.5
+                    lm_span = 1.0
+                    if len(tr['landmark_history']) >= 5:
+                        arr = np.array(tr['landmark_history'], dtype=np.float32)
+                        lm_span = float(np.max(np.ptp(arr, axis=0)))
+                    if bbox_span_ok and lm_span < 0.018:
+                        tr['liveness_flag'] = 'spoof_suspected'
+                    elif not bbox_span_ok:
+                        tr['liveness_flag'] = 'live_motion_ok'
+                elif len(tr['bbox_history']) >= 3:
+                    xs = [b[1] for b in tr['bbox_history']]
+                    ys = [b[2] for b in tr['bbox_history']]
+                    if (max(xs) - min(xs)) >= 2.0 or (max(ys) - min(ys)) >= 2.0:
+                        tr['liveness_flag'] = 'live_motion_ok'
 
                 if ass['usable']:
                     tr['usable_observations'] += 1
@@ -546,6 +620,7 @@ class CameraTracker:
                     'usable': ass['usable'],
                     'quality_score': ass['quality_score'],
                     'det_score': ass['det_score'],
+                    'occlusion_hint': ass.get('occlusion_hint', 'none'),
                     'issues': ass['issues'],
                     'matched': match_res['matched'],
                     'roll': match_res['roll'],
@@ -587,18 +662,42 @@ class CameraTracker:
             emitted_events = []
             event_type_val = self.camera_role if self.camera_role in ('entry', 'exit') else 'observation'
             for tid, tr in self.tracks.items():
-                if tr['usable_observations'] < confirm_frames:
+                needed_frames = confirm_frames + (1 if tr.get('occluded_observations', 0) > 0 and confirm_frames >= 1 else 0)
+                if tr['usable_observations'] < needed_frames:
                     continue
 
                 # Check if a registered student has majority consistent votes
                 best_roll = None
                 best_vote = None
                 for r, v in tr['known_votes'].items():
-                    if v['count'] >= confirm_frames and (best_vote is None or v['count'] > best_vote['count']):
+                    if v['count'] >= needed_frames and (best_vote is None or v['count'] > best_vote['count']):
                         best_roll = r
                         best_vote = v
 
                 if best_roll is not None and tr['emitted_state'] in ('pending', 'confirmed_unknown'):
+                    if tr['liveness_flag'] == 'spoof_suspected':
+                        tr['emitted_state'] = 'spoof_blocked'
+                        meta = best_vote['meta']
+                        avg_conf = round(sum(best_vote['confs']) / len(best_vote['confs']), 1)
+                        emitted_events.append({
+                            'event_uid': str(uuid.uuid4()),
+                            'camera_uid': self.camera_uid,
+                            'camera_role': self.camera_role,
+                            'event_type': 'spoof_alert',
+                            'is_unknown': False,
+                            'roll': best_roll,
+                            'name': meta['name'],
+                            'reg_no': meta.get('reg_no', ''),
+                            'track_id': tid,
+                            'confidence': avg_conf,
+                            'face_quality': tr['best_quality'],
+                            'lighting_status': lighting_status,
+                            'liveness_flag': 'spoof_suspected',
+                            'occlusion_hint': tr.get('occlusion_hint', 'none'),
+                            'occurred_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)),
+                        })
+                        continue
+
                     last_emit = self.cooldowns.get(best_roll, 0.0)
                     if now - last_emit < cooldown_s:
                         tr['emitted_state'] = 'cooldown_suppressed'
@@ -623,9 +722,10 @@ class CameraTracker:
                         'face_quality': tr['best_quality'],
                         'lighting_status': lighting_status,
                         'liveness_flag': tr['liveness_flag'],
+                        'occlusion_hint': tr.get('occlusion_hint', 'none'),
                         'occurred_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)),
                     })
-                elif best_roll is None and tr['unknown_votes'] >= confirm_frames:
+                elif best_roll is None and tr['unknown_votes'] >= needed_frames:
                     if tr['emitted_state'] == 'pending':
                         tr['emitted_state'] = 'confirmed_unknown'
                         tr['unknown_uid'] = str(uuid.uuid4())

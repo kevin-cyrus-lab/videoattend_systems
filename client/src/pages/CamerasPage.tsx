@@ -81,6 +81,7 @@ export default function CamerasPage({
   const [sortBy, setSortBy] = useState<'name' | 'ip_address' | 'role'>('name')
   const [selectedUids, setSelectedUids] = useState<string[]>([])
   const [groups, setGroups] = useState<CameraGroupItem[]>([])
+  const [rooms, setRooms] = useState<Array<{ id: number; code: string; name: string }>>([])
   const [bulkGroupId, setBulkGroupId] = useState('')
   const [healthHistory, setHealthHistory] = useState<HealthHistoryResponse | null>(null)
 
@@ -88,7 +89,8 @@ export default function CamerasPage({
     name: '',
     manufacturer: 'Campus IP CCTV',
     model: 'H.264/H.265 IPC',
-    role: 'corridor',
+    role: 'entry',
+    room_id: '2',
     ip_address: '',
     management_ip: '',
     port: '554',
@@ -99,14 +101,18 @@ export default function CamerasPage({
     subnet_mask: '255.255.255.0',
     gateway: '',
     transport: 'tcp',
-    physical_location: 'Block A • Corridor',
+    physical_location: 'Block A • Classroom 102',
     recording_policy: 'event',
   })
 
   const loadGroups = useCallback(async () => {
     try {
-      const gRes = await apiFetch<{ groups: CameraGroupItem[] }>('/camera-groups', token)
+      const [gRes, hRes] = await Promise.all([
+        apiFetch<{ groups: CameraGroupItem[] }>('/camera-groups', token),
+        apiFetch<{ rooms: Array<{ id: number; code: string; name: string }> }>('/campus/hierarchy', token).catch(() => ({ rooms: [] })),
+      ])
       setGroups(gRes.groups || [])
+      setRooms(hRes.rooms || [])
     } catch {
       // ignore
     }
@@ -221,7 +227,7 @@ export default function CamerasPage({
     try {
       await apiFetch('/cameras', token, {
         method: 'POST',
-        body: JSON.stringify({ ...newCam, port: Number(newCam.port) }),
+        body: JSON.stringify({ ...newCam, port: Number(newCam.port), room_id: Number(newCam.room_id || 1) }),
       })
       setShowAddCam(false)
       setNewCam({ ...newCam, name: '', ip_address: '', management_ip: '', username: '', password: '' })
@@ -653,6 +659,8 @@ export default function CamerasPage({
             <div>
               <label className="field-label">Role</label>
               <select value={newCam.role} onChange={(e) => setNewCam({ ...newCam, role: e.target.value })}>
+                <option value="entry">Entry / IN Doorway</option>
+                <option value="exit">Exit / OUT Doorway</option>
                 <option value="classroom">Classroom</option>
                 <option value="corridor">Corridor</option>
                 <option value="laboratory">Laboratory</option>
@@ -660,6 +668,19 @@ export default function CamerasPage({
                 <option value="common_area">Common Area</option>
                 <option value="parking">Parking</option>
                 <option value="other">Other</option>
+              </select>
+            </div>
+            <div>
+              <label className="field-label">Assigned Classroom / Room</label>
+              <select value={newCam.room_id} onChange={(e) => setNewCam({ ...newCam, room_id: e.target.value })}>
+                {rooms.length > 0
+                  ? rooms.map((r) => <option key={r.id} value={r.id}>{r.code} — {r.name}</option>)
+                  : (
+                    <>
+                      <option value="1">A-101 — Classroom 101</option>
+                      <option value="2">A-102 — Classroom 102</option>
+                    </>
+                  )}
               </select>
             </div>
           </div>

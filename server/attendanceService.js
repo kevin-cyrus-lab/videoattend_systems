@@ -109,16 +109,16 @@ function processIncomingEvent(db, payload) {
   const isTest = isTestRaw ? 1 : 0
   const cameraUid = cameraUidRaw || cameraRole || 'entry'
 
-  // Enforce strict doorway camera role invariant
+  // Enforce strict doorway camera role invariant (allow spoof_alert safety events on any camera)
   const allowedRoles = ['entry', 'exit', 'classroom', 'corridor', 'laboratory', 'library', 'common_area', 'parking', 'other']
   if (!allowedRoles.includes(cameraRole)) {
     return { ok: false, status: 400, error: 'camera_role is invalid' }
   }
-  if (cameraRole === 'entry' && eventType && eventType !== 'entry') {
+  if (cameraRole === 'entry' && eventType && eventType !== 'entry' && eventType !== 'spoof_alert') {
     addSystemLog(db, 'warn', 'attendance', `Rejected mismatched event_type=${eventType} from camera_role=${cameraRole}`)
     return { ok: false, status: 400, error: `Camera role ${cameraRole} cannot emit ${eventType} event` }
   }
-  if (cameraRole === 'exit' && eventType && eventType !== 'exit') {
+  if (cameraRole === 'exit' && eventType && eventType !== 'exit' && eventType !== 'spoof_alert') {
     addSystemLog(db, 'warn', 'attendance', `Rejected mismatched event_type=${eventType} from camera_role=${cameraRole}`)
     return { ok: false, status: 400, error: `Camera role ${cameraRole} cannot emit ${eventType} event` }
   }
@@ -126,14 +126,47 @@ function processIncomingEvent(db, payload) {
     return { ok: false, status: 400, error: `Non-doorway camera (${cameraRole}) cannot emit ${eventType} attendance events` }
   }
 
-  // Locate target active session (never silently assign to an arbitrary draft/stopped session)
+  // Locate target active session routed strictly by camera -> room_id (supporting concurrent classrooms)
   let sess = null
   if (explicitSessionId) {
     sess = db.prepare('SELECT * FROM sessions WHERE id=?').get(explicitSessionId)
   } else {
-    sess = db.prepare(
-      "SELECT * FROM sessions WHERE status='active' AND COALESCE(is_test_session, 0)=? ORDER BY id DESC LIMIT 1"
-    ).get(isTest)
+    let camRoomId = null
+    try {
+      const camRow = db.prepare(`
+        SELECT room_id FROM cameras
+        WHERE camera_uid=? OR role=?
+        ORDER BY CASE WHEN camera_uid=? THEN 0 ELSE 1 END LIMIT 1
+      `).get(cameraUid, cameraRole, cameraUid)
+      camRoomId = camRow ? camRow.room_id : null
+    } catch {
+      camRoomId = null
+    }
+
+    if (camRoomId) {
+      sess = db.prepare(
+        "SELECT * FROM sessions WHERE status='active' AND COALESCE(is_test_session, 0)=? AND room_id=? ORDER BY id DESC LIMIT 1"
+      ).get(isTest, camRoomId)
+      if (!sess && Number(camRoomId) === 1) {
+        // Legacy sessions created without room_id route cleanly to default Room 1
+        sess = db.prepare(
+          "SELECT * FROM sessions WHERE status='active' AND COALESCE(is_test_session, 0)=? AND room_id IS NULL ORDER BY id DESC LIMIT 1"
+        ).get(isTest)
+      }
+      if (!sess) {
+        return {
+          ok: false,
+          status: 409,
+          ignored: true,
+          reason: 'no_active_session_for_room',
+          error: `No active attendance session assigned to camera room #${camRoomId}`,
+        }
+      }
+    } else {
+      sess = db.prepare(
+        "SELECT * FROM sessions WHERE status='active' AND COALESCE(is_test_session, 0)=? ORDER BY id DESC LIMIT 1"
+      ).get(isTest)
+    }
   }
 
   if (!sess || sess.status !== 'active') {
@@ -253,6 +286,45 @@ function processIncomingEvent(db, payload) {
       }
     } catch {
       return { ok: true, kind: 'duplicate_ignored', sessionId: sess.id }
+    }
+  }
+
+  // Handle blocked static-photo/screen spoof attempts BEFORE modifying attendance occupancy
+  if (eventType === 'spoof_alert' || livenessFlag === 'spoof_suspected') {
+    const uid = eventUid || `spoof-${sess.id}-${cameraUid}-${trackId || Date.now()}`
+    const candidatePhoto = roll ? db.prepare('SELECT photo FROM students WHERE roll=?').get(roll)?.photo || null : null
+    try {
+      db.prepare(`
+        INSERT OR IGNORE INTO review_cases(
+          case_uid, session_id, case_type, severity, camera_uid, event_uid,
+          student_roll, confidence, face_quality, lighting_status, reference_photo,
+          status, created_at, updated_at, is_test
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'open',?,?,?)
+      `).run(
+        `rc-spoof-${uid}`,
+        sess.id,
+        'spoof_alert',
+        'high',
+        cameraUid,
+        uid,
+        roll || null,
+        confidence || 0,
+        faceQuality || 0,
+        lightingStatus || 'normal',
+        candidatePhoto,
+        occurredAt,
+        occurredAt,
+        isTest
+      )
+      addSystemLog(db, 'warn', 'anti_spoof', `Blocked static spoof attempt on ${cameraUid} for Roll ${roll || 'unknown'} (session #${sess.id})`)
+    } catch {
+      // Non-fatal
+    }
+    return {
+      ok: true,
+      kind: 'spoof_blocked',
+      sessionId: sess.id,
+      summary: getSessionOccupancySummary(db, sess.id),
     }
   }
 
